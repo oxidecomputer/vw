@@ -3867,6 +3867,9 @@ async fn worker_task(
                     info_with_stack,
                     rpc_handler: Some(rpc_handler),
                     auto_project,
+                    toolchain: ws_utf8
+                        .as_deref()
+                        .and_then(vw_lib::declared_toolchain),
                     raw_log,
                     ..Default::default()
                 })

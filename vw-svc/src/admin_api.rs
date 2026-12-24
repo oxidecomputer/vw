@@ -292,6 +292,7 @@ mod in_use_test {
             user: user.to_owned(),
             environment: Environment {
                 name: name.to_owned(),
+                toolchain: Default::default(),
                 images: images.map(|[vivado, helios, artifact]| {
                     EnvironmentImages {
                         vivado: image(vivado),

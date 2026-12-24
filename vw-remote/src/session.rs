@@ -415,6 +415,7 @@ async fn start(
             info_with_stack: params.info_with_stack,
             rpc_handler: Some(rpc_handler),
             auto_project: selection.auto_project,
+            toolchain: vw_lib::declared_toolchain(root),
             raw_log,
             ..Default::default()
         })

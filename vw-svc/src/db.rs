@@ -13,9 +13,10 @@ use std::sync::OnceLock;
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use vw_api_types_versions::latest::{
-    Environment, EnvironmentImages, SshKeyPair, UserEnvironment,
+    Environment, EnvironmentImages, SshKeyPair, Toolchain, UserEnvironment,
     UserEnvironmentPathParam,
 };
+use vw_api_types_versions::v1;
 
 use crate::reconciler::{InstanceKind, InstanceMap, UserInstance};
 
@@ -157,6 +158,25 @@ fn key(user: &str, name: &str) -> String {
     format!("{user}/{name}")
 }
 
+/// Read an environment's record, whichever version of this service wrote it.
+///
+/// Records from before environments had a toolchain say nothing about one, so
+/// they are read as what they are and converted. Told apart by the field being
+/// absent rather than by the current shape failing to parse: a toolchain that
+/// is there and unreadable is an error, not a 2025.1 environment.
+fn decode_environment(value: &str) -> Result<Environment, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        toolchain: Option<serde::de::IgnoredAny>,
+    }
+
+    if serde_json::from_str::<Probe>(value)?.toolchain.is_some() {
+        serde_json::from_str(value)
+    } else {
+        serde_json::from_str::<v1::Environment>(value).map(Into::into)
+    }
+}
+
 /// Every environment in the db, with the owning user.
 pub(crate) fn list_all_environments() -> Result<Vec<UserEnvironment>, ListError>
 {
@@ -173,7 +193,7 @@ pub(crate) fn list_all_environments() -> Result<Vec<UserEnvironment>, ListError>
         };
         environments.push(UserEnvironment {
             user: user.to_owned(),
-            environment: serde_json::from_str(value.value()).map_err(
+            environment: decode_environment(value.value()).map_err(
                 |source| ListError::Decode {
                     key: key.to_owned(),
                     source,
@@ -262,7 +282,7 @@ pub(crate) fn list_user_environments(
         if !key.starts_with(&prefix) {
             break;
         }
-        environments.push(serde_json::from_str(value.value()).map_err(
+        environments.push(decode_environment(value.value()).map_err(
             |source| ListError::Decode {
                 key: key.to_owned(),
                 source,
@@ -275,12 +295,14 @@ pub(crate) fn list_user_environments(
 
 pub(crate) fn create_environment(
     env: UserEnvironmentPathParam,
+    toolchain: Toolchain,
     images: Option<EnvironmentImages>,
     ssh_key: &SshKeyPair,
 ) -> Result<(), CreateError> {
     let key = key(&env.user, &env.name);
     let value = serde_json::to_string(&Environment {
         name: env.name,
+        toolchain,
         images,
         vivado_instance: None,
         helios_instance: None,
@@ -353,7 +375,7 @@ pub(crate) fn get_environment_status(
         .get(key.as_str())?
         .ok_or(GetError::NoSuchEnvironment)?;
 
-    Ok(serde_json::from_str(value.value())?)
+    Ok(decode_environment(value.value())?)
 }
 
 pub(crate) fn update_environment_status(
@@ -376,4 +398,47 @@ pub(crate) fn update_environment_status(
     tx.commit()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod decode_test {
+    use super::*;
+
+    fn record(extra: &str, image: &str) -> String {
+        let image =
+            format!(r#"{{"id":"{}","name":"{image}"}}"#, uuid::Uuid::new_v4());
+        format!(
+            r#"{{"name":"alpha",{extra}"images":{{"vivado":{image},"helios":{image},"artifact":{image}}},
+               "vivado_instance":null,"helios_instance":null,"artifact_instance":null}}"#
+        )
+    }
+
+    /// The database outlives the service that wrote it, and every environment
+    /// on the rack was recorded without a toolchain.
+    #[test]
+    fn a_record_from_before_toolchains_is_read_by_its_image() {
+        for (image, expected) in [
+            ("vw-vivado-20260917123456", "vivado 2025.1"),
+            ("vw-vivado-2026-2-20261224204600", "vivado 2026.2"),
+            ("somebodys-own", "vivado 2025.1"),
+        ] {
+            let read = decode_environment(&record("", image)).unwrap();
+            assert_eq!(read.toolchain.to_string(), expected, "{image}");
+            assert_eq!(read.images.unwrap().vivado.name, image);
+        }
+    }
+
+    #[test]
+    fn a_recorded_toolchain_is_what_it_says() {
+        let written = r#""toolchain":{"name":"vivado","version":"2026.2"},"#;
+        let read =
+            decode_environment(&record(written, "somebodys-own")).unwrap();
+        assert_eq!(read.toolchain.to_string(), "vivado 2026.2");
+    }
+
+    #[test]
+    fn an_unreadable_toolchain_is_not_mistaken_for_an_old_record() {
+        let written = r#""toolchain":{"name":"other","version":"1.0"},"#;
+        assert!(decode_environment(&record(written, "x")).is_err());
+    }
 }

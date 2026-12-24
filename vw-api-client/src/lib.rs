@@ -39,6 +39,7 @@ pub mod user {
             FileEntry = vw_api_types_versions::latest::FileEntry,
             SyncPlan = vw_api_types_versions::latest::SyncPlan,
             TargetKind = vw_api_types_versions::latest::TargetKind,
+            Toolchain = vw_api_types_versions::latest::Toolchain,
             TreeManifest = vw_api_types_versions::latest::TreeManifest,
             Workspace = vw_api_types_versions::latest::Workspace,
         },
@@ -76,7 +77,10 @@ pub mod agent {
 /// Client for the vw admin API.
 pub mod admin {
     progenitor::generate_api!(
-        "../openapi/vw-admin-api/vw-admin-api-latest.json"
+        spec = "../openapi/vw-admin-api/vw-admin-api-latest.json",
+        replace = {
+            Toolchain = vw_api_types_versions::latest::Toolchain,
+        },
     );
 }
 

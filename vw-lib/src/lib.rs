@@ -56,6 +56,8 @@ pub use vw_core::{
 };
 pub use vw_core::{mapping, nvc_helpers, visitor};
 
+pub use vw_toolchain::{Toolchain, ToolchainName, ToolchainVersion};
+
 pub use session_lock::{build_dir_in_use, lock_build_dir, BuildLock};
 
 /// Start a `cargo` that resolves its own toolchain.
@@ -110,6 +112,19 @@ pub struct WorkspaceConfig {
     /// don't publish their own supported-parts list.
     #[serde(default)]
     pub targets: Option<TargetsConfig>,
+    /// Project-scope: the vendor toolchain this workspace builds with,
+    /// and at which release. Decides which image a cloud environment
+    /// created from here boots, and is checked against the tool that
+    /// actually starts wherever a build runs.
+    ///
+    /// Only the ENTRY workspace's counts, like `[test-dependencies]`:
+    /// a build runs in one tool, and the project is what chooses it.
+    ///
+    /// `None` when `vw.toml` does not say. A cloud environment treats
+    /// that as [`Toolchain::default`]; a local build uses whatever is
+    /// installed, as it did before there was anything to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<Toolchain>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1065,6 +1080,9 @@ pub fn init_workspace(
         dependencies: HashMap::new(),
         test_dependencies: HashMap::new(),
         targets: None,
+        // Written out rather than left to the default, so a new workspace
+        // shows what it builds with and where to change it.
+        toolchain: Some(Toolchain::default()),
     };
 
     save_workspace_config(workspace_dir, &config)?;
@@ -1650,6 +1668,7 @@ pub async fn add_dependency_with_token(
                 dependencies: HashMap::new(),
                 test_dependencies: HashMap::new(),
                 targets: None,
+                toolchain: None,
             }
         });
 
@@ -5628,6 +5647,15 @@ pub fn load_workspace_config(
     Ok(config)
 }
 
+/// The toolchain a workspace's `vw.toml` asks for, if it asks for one.
+///
+/// `None` for a `vw.toml` that cannot be read, too: this is for whoever is
+/// about to start the tool, and a broken configuration has already been
+/// reported by whatever loaded it to decide what to build.
+pub fn declared_toolchain(workspace_dir: &Utf8Path) -> Option<Toolchain> {
+    load_workspace_config(workspace_dir).ok()?.toolchain
+}
+
 /// The longest a workspace name may be on its own.
 ///
 /// The name becomes the last component of an object store bucket
@@ -7421,6 +7449,43 @@ your_instance_name : primary_clock\n\
         assert_eq!(dep.branch(), Some("main"));
         assert!(dep.recursive);
         assert_eq!(dep.src, vec!["hdl/ip/vhd".to_string()]);
+    }
+
+    #[test]
+    fn a_workspace_names_its_toolchain() {
+        let toml = r#"
+            [workspace]
+            name = "redhawk"
+            version = "0.1.0"
+
+            [toolchain]
+            name = "vivado"
+            version = "2026.2"
+        "#;
+        let config: WorkspaceConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.toolchain.unwrap().to_string(), "vivado 2026.2");
+    }
+
+    /// Every `vw.toml` there is from before this could be said.
+    #[test]
+    fn a_workspace_need_not_name_a_toolchain() {
+        let toml = "[workspace]\nname = \"old\"\nversion = \"0.1.0\"";
+        let config: WorkspaceConfig = toml::from_str(toml).unwrap();
+        assert!(config.toolchain.is_none());
+    }
+
+    /// `vw add` parses `vw.toml` and writes it back out, so anything the
+    /// parsed form cannot hold is silently deleted.
+    #[test]
+    fn rewriting_the_configuration_keeps_the_toolchain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        init_workspace(root, String::from("fresh"), None).unwrap();
+        assert_eq!(declared_toolchain(root), Some(Toolchain::default()));
+
+        let config = load_workspace_config(root).unwrap();
+        save_workspace_config(root, &config).unwrap();
+        assert_eq!(declared_toolchain(root), Some(Toolchain::default()));
     }
 
     /// The metroid layout: `path = "..."` and nothing else.

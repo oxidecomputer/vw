@@ -19,6 +19,7 @@ api_versions!([
     // |  example for the next person.
     // v
     // (next_int, IDENT),
+    (8, TOOLCHAINS),
     (7, DRIVER_CARGO),
     (6, ANODIZE_PHASE),
     (5, WORKSPACES),
@@ -48,6 +49,14 @@ api_versions!([
 /// well-behaved client already sends.
 pub const API_VERSION_HEADER: &str = "api-version";
 
+/// A page of results in the shape an earlier version of the API gave them.
+fn older_page<New, Old: From<New>>(page: ResultsPage<New>) -> ResultsPage<Old> {
+    ResultsPage {
+        next_page: page.next_page,
+        items: page.items.into_iter().map(Into::into).collect(),
+    }
+}
+
 /// User API. For all endpoints, the caller is identified by a Github access
 /// token in the authorization header of the request.
 #[api_description]
@@ -62,10 +71,44 @@ pub trait VwUserApi {
     #[endpoint {
         method = GET,
         path = "/environments",
+        versions = VERSION_TOOLCHAINS..,
     }]
     async fn get_environments(
         rqctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<ResultsPage<latest::Environment>>, HttpError>;
+
+    /// Return a list of all environments for the calling user.
+    #[endpoint {
+        operation_id = "get_environments",
+        method = GET,
+        path = "/environments",
+        versions = ..VERSION_TOOLCHAINS,
+    }]
+    async fn get_environments_v1(
+        rqctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<ResultsPage<v1::Environment>>, HttpError> {
+        Ok(Self::get_environments(rqctx).await?.map(older_page))
+    }
+
+    /// Create an environment with the specified name.
+    ///
+    /// The toolchain the environment builds with and the images its instances
+    /// boot from are chosen here and pinned for the life of the environment.
+    /// Any image named in the body must already exist.
+    ///
+    /// Returns the ssh keypair generated for the new environment, so a caller
+    /// can save it without a second round trip. The same pair is available
+    /// afterwards from `get_environment_keys`.
+    #[endpoint {
+        method = PUT,
+        path = "/environment/{name}",
+        versions = VERSION_TOOLCHAINS..,
+    }]
+    async fn create_environment(
+        rqctx: RequestContext<Self::Context>,
+        path_params: Path<latest::EnvironmentPathParam>,
+        body: TypedBody<latest::EnvironmentCreate>,
+    ) -> Result<HttpResponseCreated<latest::SshKeyPair>, HttpError>;
 
     /// Create an environment with the specified name.
     ///
@@ -77,24 +120,45 @@ pub trait VwUserApi {
     /// can save it without a second round trip. The same pair is available
     /// afterwards from `get_environment_keys`.
     #[endpoint {
+        operation_id = "create_environment",
         method = PUT,
-        path = "/environment/{name}"
+        path = "/environment/{name}",
+        versions = ..VERSION_TOOLCHAINS,
     }]
-    async fn create_environment(
+    async fn create_environment_v1(
         rqctx: RequestContext<Self::Context>,
-        path_params: Path<latest::EnvironmentPathParam>,
-        body: TypedBody<latest::EnvironmentCreate>,
-    ) -> Result<HttpResponseCreated<latest::SshKeyPair>, HttpError>;
+        path_params: Path<v1::EnvironmentPathParam>,
+        body: TypedBody<v1::EnvironmentCreate>,
+    ) -> Result<HttpResponseCreated<v1::SshKeyPair>, HttpError> {
+        Self::create_environment(rqctx, path_params, body.map(Into::into)).await
+    }
 
     /// Get an environment with the specified name.
     #[endpoint {
         method = GET,
-        path = "/environment/{name}"
+        path = "/environment/{name}",
+        versions = VERSION_TOOLCHAINS..,
     }]
     async fn get_environment(
         rqctx: RequestContext<Self::Context>,
         path_params: Path<latest::EnvironmentPathParam>,
     ) -> Result<HttpResponseOk<latest::Environment>, HttpError>;
+
+    /// Get an environment with the specified name.
+    #[endpoint {
+        operation_id = "get_environment",
+        method = GET,
+        path = "/environment/{name}",
+        versions = ..VERSION_TOOLCHAINS,
+    }]
+    async fn get_environment_v1(
+        rqctx: RequestContext<Self::Context>,
+        path_params: Path<v1::EnvironmentPathParam>,
+    ) -> Result<HttpResponseOk<v1::Environment>, HttpError> {
+        Ok(Self::get_environment(rqctx, path_params)
+            .await?
+            .map(Into::into))
+    }
 
     /// Delete an environment with the specified name.
     #[endpoint {
@@ -916,10 +980,25 @@ pub trait VwAdminApi {
     #[endpoint {
         method = GET,
         path = "/environments",
+        versions = VERSION_TOOLCHAINS..,
     }]
     async fn get_environments(
         rqctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<ResultsPage<latest::UserEnvironment>>, HttpError>;
+
+    /// Return a list of all environments.
+    #[endpoint {
+        operation_id = "get_environments",
+        method = GET,
+        path = "/environments",
+        versions = ..VERSION_TOOLCHAINS,
+    }]
+    async fn get_environments_v1(
+        rqctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<ResultsPage<v1::UserEnvironment>>, HttpError>
+    {
+        Ok(Self::get_environments(rqctx).await?.map(older_page))
+    }
 
     /// Delete an environment with the specified name for the specified user.
     #[endpoint {

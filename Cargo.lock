@@ -5972,6 +5972,7 @@ dependencies = [
  "schemars",
  "serde",
  "uuid",
+ "vw-toolchain",
 ]
 
 [[package]]
@@ -6078,6 +6079,7 @@ dependencies = [
  "url",
  "vhdl_lang",
  "vw-core",
+ "vw-toolchain",
 ]
 
 [[package]]
@@ -6216,6 +6218,17 @@ dependencies = [
  "schemars",
  "serde",
  "vw-api-types-versions",
+]
+
+[[package]]
+name = "vw-toolchain"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "toml 0.8.23",
 ]
 
 [[package]]

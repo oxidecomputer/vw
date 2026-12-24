@@ -22,6 +22,7 @@ use colored::*;
 use indicatif::ProgressBar;
 use std::time::{Duration, Instant};
 use vw_api_client::user::{types, Client};
+use vw_lib::Toolchain;
 
 /// The vw service commands talk to when the caller does not name one.
 ///
@@ -153,7 +154,13 @@ pub struct CloudArgs {
 pub enum CloudCommand {
     #[command(about = "List your remote build environments")]
     List,
-    #[command(about = "Create a remote build environment")]
+    #[command(
+        about = "Create a remote build environment",
+        long_about = "Create a remote build environment.\n\nIt is created \
+                      for the toolchain this workspace's vw.toml names, and \
+                      keeps it for life: a branch that moves to another \
+                      release needs an environment of its own."
+    )]
     Create {
         #[arg(help = "Environment name")]
         name: String,
@@ -161,7 +168,7 @@ pub enum CloudCommand {
             long,
             value_name = "IMAGE",
             help = "Image the vivado instance boots from. Defaults to the \
-                    newest the service can see."
+                    newest the service can see for this workspace's toolchain."
         )]
         vivado_image: Option<String>,
         #[arg(
@@ -415,8 +422,9 @@ pub enum AdminCommand {
     #[command(
         about = "Delete images nothing is using and nothing would use",
         long_about = "Delete the service's images that nothing is using and \
-                      nothing would use.\n\nEach kind keeps its newest image \
-                      — what an environment created now would boot — and \
+                      nothing would use.\n\nEach kind, and each toolchain release, \
+                      keeps its newest image — what an environment created \
+                      now would boot — and \
                       every image an environment is booting, however old. \
                       Only the service's own images in its project are ever \
                       candidates, so the rack's base images are not at risk."
@@ -446,6 +454,18 @@ pub enum CloudError {
         .0.join(", ")
     )]
     AmbiguousEnvironment(Vec<String>),
+    #[error(
+        "this workspace builds with {wanted}, but environment \
+         '{environment}' has {has}. {}",
+        toolchain_advice(.wanted, .candidates)
+    )]
+    WrongToolchain {
+        environment: String,
+        wanted: Toolchain,
+        has: Toolchain,
+        /// The caller's environments that would do.
+        candidates: Vec<String>,
+    },
     #[error(
         "the workspace name '{0}' in {} cannot be used: {1}",
         crate::cloud_config::FILE
@@ -513,6 +533,25 @@ pub enum CloudError {
     HomeNotUtf8(std::path::PathBuf),
 }
 
+/// What to do about an environment that has the wrong toolchain.
+///
+/// Names the environments that have the right one, since the usual cause is
+/// having switched to a branch that builds somewhere else.
+fn toolchain_advice(wanted: &Toolchain, candidates: &[String]) -> String {
+    match candidates {
+        [] => format!(
+            "None of yours has {wanted}; create one with `vw cloud create \
+             <name>` and pick it for this checkout with `vw cloud set \
+             environment <name>`"
+        ),
+        some => format!(
+            "These have {wanted}: {}. Say which with --env, or set one for \
+             this checkout with `vw cloud set environment <name>`",
+            some.join(", ")
+        ),
+    }
+}
+
 /// A connection to the service, and whether we had a credential to offer it.
 pub struct Session {
     pub client: Client,
@@ -561,10 +600,22 @@ pub async fn run(args: CloudArgs) -> Result<(), CloudError> {
             key_dir,
             wait,
         } => {
+            // Left unsaid when the workspace does not say, or when there is
+            // no workspace here, so the service applies its own default — and
+            // a `--vivado-image` can speak for itself.
+            let toolchain = match crate::cloud_sync::workspace_root() {
+                Ok(dir) => {
+                    vw_lib::load_workspace_config(&dir)
+                        .map_err(CloudError::WorkspaceConfig)?
+                        .toolchain
+                }
+                Err(_) => None,
+            };
             create(
                 &session,
                 &name,
                 types::EnvironmentCreate {
+                    toolchain,
                     vivado_image,
                     helios_image,
                     artifact_image,
@@ -925,8 +976,9 @@ async fn admin_list(session: &AdminSession) -> Result<(), CloudError> {
             current = Some(&entry.user);
         }
         println!(
-            "  {} - {}",
+            "  {} - {} - {}",
             entry.environment.name.cyan(),
+            entry.environment.toolchain,
             admin_instance_summary(&entry.environment),
         );
     }
@@ -1130,8 +1182,9 @@ async fn list(session: &Session) -> Result<(), CloudError> {
     println!("Environments:");
     for environment in &environments {
         println!(
-            "  {} - {}",
+            "  {} - {} - {}",
             environment.name.cyan(),
+            environment.toolchain,
             instance_summary(environment)
         );
     }
@@ -1141,12 +1194,12 @@ async fn list(session: &Session) -> Result<(), CloudError> {
 async fn create(
     session: &Session,
     name: &str,
-    images: types::EnvironmentCreate,
+    request: types::EnvironmentCreate,
     key_dir: Option<&Utf8Path>,
     wait: bool,
 ) -> Result<(), CloudError> {
     let keys = vw_api_client::retrying(|| {
-        session.client.create_environment(name, &images)
+        session.client.create_environment(name, &request)
     })
     .await
     .map_err(|e| session.error(e))?
@@ -1290,6 +1343,7 @@ async fn get(session: &Session, name: &str) -> Result<(), CloudError> {
     let environment = environment.into_inner();
 
     println!("{}", environment.name.cyan());
+    println!("  toolchain {}", environment.toolchain);
     if let Some(images) = &environment.images {
         println!("  images");
         for ((label, _), image) in INSTANCES.iter().zip([
@@ -1592,6 +1646,8 @@ pub enum Chose {
     Manifest,
     /// The only environment there is.
     Inferred,
+    /// The only environment that has this workspace's toolchain.
+    Toolchain,
 }
 
 impl Chose {
@@ -1601,6 +1657,7 @@ impl Chose {
             Chose::File => crate::cloud_config::FILE,
             Chose::Manifest => "vw.toml",
             Chose::Inferred => "the only one",
+            Chose::Toolchain => "the only one with this toolchain",
         }
     }
 }
@@ -1662,9 +1719,11 @@ pub fn workspace_slot(
 /// Which environment and slot a command should act on.
 ///
 /// The environment is settled in order: what was said, then what this checkout
-/// records, then the only one there is. Two environments, nothing said and
-/// nothing recorded is a question only the developer can answer, and guessing
-/// would build somewhere they did not intend.
+/// records, then the only one there is, then the only one with this
+/// workspace's toolchain. That last is what lets a checkout with nothing
+/// recorded follow its branch from one release to another. Several that would
+/// do, nothing said and nothing recorded is a question only the developer can
+/// answer, and guessing would build somewhere they did not intend.
 pub async fn resolve_target(
     session: &Session,
     named: Option<&str>,
@@ -1713,10 +1772,82 @@ pub async fn resolve_target(
             environment_from: Chose::Inferred,
             workspace_from,
         }),
-        _ => Err(CloudError::AmbiguousEnvironment(
-            environments.iter().map(|e| e.name.clone()).collect(),
-        )),
+        _ => {
+            let wanted = workspace_toolchain(&workspace_dir)?;
+            match with_toolchain(&environments, &wanted).as_slice() {
+                [only] => Ok(Target {
+                    environment: only.clone(),
+                    workspace,
+                    environment_from: Chose::Toolchain,
+                    workspace_from,
+                }),
+                _ => Err(CloudError::AmbiguousEnvironment(
+                    environments.iter().map(|e| e.name.clone()).collect(),
+                )),
+            }
+        }
     }
+}
+
+/// The toolchain a workspace builds with in the cloud.
+///
+/// Saying nothing means [`Toolchain::default`], the same as it means to the
+/// service when an environment is created.
+fn workspace_toolchain(
+    workspace_dir: &Utf8Path,
+) -> Result<Toolchain, CloudError> {
+    Ok(vw_lib::load_workspace_config(workspace_dir)
+        .map_err(CloudError::WorkspaceConfig)?
+        .toolchain
+        .unwrap_or_default())
+}
+
+/// The names of the environments that have `wanted`.
+fn with_toolchain(
+    environments: &[types::Environment],
+    wanted: &Toolchain,
+) -> Vec<String> {
+    environments
+        .iter()
+        .filter(|e| e.toolchain == *wanted)
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+/// Refuse to build in an environment that has some other toolchain.
+///
+/// An environment's toolchain is fixed when it is created, and a checkout's
+/// changes with its branch, so the two come apart as soon as one branch moves
+/// to a new release. The build would mostly work, which is the problem: it
+/// would be a build with the wrong tool that said nothing about it.
+async fn check_toolchain(
+    session: &Session,
+    target: &Target,
+) -> Result<(), CloudError> {
+    let wanted = workspace_toolchain(&crate::cloud_sync::workspace_root()?)?;
+    let environment = vw_api_client::retrying(|| {
+        session.client.get_environment(&target.environment)
+    })
+    .await
+    .map_err(|e| session.error(e))?
+    .into_inner();
+
+    if environment.toolchain == wanted {
+        return Ok(());
+    }
+
+    let environments =
+        vw_api_client::retrying(|| session.client.get_environments())
+            .await
+            .map_err(|e| session.error(e))?
+            .into_inner()
+            .items;
+    Err(CloudError::WrongToolchain {
+        environment: environment.name,
+        has: environment.toolchain,
+        candidates: with_toolchain(&environments, &wanted),
+        wanted,
+    })
 }
 
 impl Session {
@@ -1752,11 +1883,18 @@ pub async fn clean_build_output(
 ///
 /// A build reads what is on the instance, so this is what makes it the same
 /// code the developer is looking at.
+///
+/// The toolchain is checked first, unless all that is wanted is the helios
+/// instance: the driver is built by cargo, and the vendor's tools have no
+/// part in it.
 pub async fn sync_for_build(
     session: &Session,
     target: &Target,
     only: Option<vw_api_types_versions::latest::TargetKind>,
 ) -> Result<(), CloudError> {
+    if only != Some(vw_api_types_versions::latest::TargetKind::Helios) {
+        check_toolchain(session, target).await?;
+    }
     crate::cloud_sync::run(
         session,
         target,
@@ -2196,6 +2334,60 @@ mod test {
     use super::*;
 
     use vw_api_types_versions::latest::{Artifact, TargetKind};
+
+    fn environment(name: &str, version: &str) -> types::Environment {
+        types::Environment {
+            name: name.to_owned(),
+            toolchain: vivado(version),
+            images: None,
+            vivado_instance: None,
+            helios_instance: None,
+            artifact_instance: None,
+        }
+    }
+
+    fn vivado(version: &str) -> Toolchain {
+        Toolchain {
+            name: vw_lib::ToolchainName::Vivado,
+            version: version.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn environments_are_matched_by_toolchain() {
+        let environments = [
+            environment("darmok", "2025.1"),
+            environment("jalad", "2026.2"),
+        ];
+
+        assert_eq!(with_toolchain(&environments, &vivado("2026.2")), ["jalad"]);
+        assert!(with_toolchain(&environments, &vivado("2027.1")).is_empty());
+    }
+
+    /// The person reading this has usually just switched branches, and wants
+    /// to be told where to build rather than only that they cannot.
+    #[test]
+    fn the_wrong_toolchain_says_where_the_right_one_is() {
+        let refused = |candidates| {
+            CloudError::WrongToolchain {
+                environment: "darmok".to_owned(),
+                wanted: vivado("2026.2"),
+                has: vivado("2025.1"),
+                candidates,
+            }
+            .to_string()
+        };
+
+        let elsewhere = refused(vec!["jalad".to_owned()]);
+        assert!(elsewhere.contains("vivado 2025.1"), "{elsewhere}");
+        assert!(
+            elsewhere.contains("have vivado 2026.2: jalad"),
+            "{elsewhere}"
+        );
+
+        let nowhere = refused(Vec::new());
+        assert!(nowhere.contains("vw cloud create"), "{nowhere}");
+    }
 
     /// `vw cloud` with nothing but a subcommand, so that what comes back is
     /// whatever the defaults and the environment resolved to.

@@ -82,7 +82,9 @@ impl From<oxide::ImageError> for dropshot::HttpError {
             // The caller named an image that is not there, or asked for a kind
             // the rack has no image for. Either way they can act on it.
             oxide::ImageError::NoSuchImage(_)
-            | oxide::ImageError::NoMatchingImage(_) => {
+            | oxide::ImageError::NoMatchingImage(_)
+            | oxide::ImageError::NoToolchainImage { .. }
+            | oxide::ImageError::WrongToolchain { .. } => {
                 dropshot::HttpError::for_bad_request(None, message)
             }
             // Something about this service or the rack behind it, not the

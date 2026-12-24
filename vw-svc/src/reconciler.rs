@@ -355,21 +355,6 @@ impl InstanceKind {
     pub(crate) const ALL: [InstanceKind; 3] =
         [Self::Vivado, Self::Helios, Self::Artifact];
 
-    /// Images for this kind are named with this prefix followed by a date, and
-    /// an environment that does not name an image explicitly gets the newest
-    /// one that matches.
-    ///
-    /// These are vw's own images, built by `redhawk-dev-image`, each of which
-    /// has an agent already installed and enabled. A stock OS image will boot
-    /// and answer ssh, but nothing will ever reach it through this service.
-    pub(crate) fn image_prefix(&self) -> &'static str {
-        match self {
-            Self::Vivado => "vw-vivado-",
-            Self::Helios => "vw-helios-",
-            Self::Artifact => "vw-artifact-",
-        }
-    }
-
     /// How much machine this kind of instance gets.
     ///
     /// Synthesis and a kernel build both take whatever they are given, so the

@@ -79,6 +79,19 @@ impl VwUserApi for UserApi {
             dropshot::HttpError::for_bad_request(None, e)
         })?;
 
+        // What was asked for, then what the image asked for carries, then the
+        // release everything was on before there was a choice. Never what
+        // happens to be newest.
+        let toolchain = requested
+            .toolchain
+            .clone()
+            .or_else(|| {
+                requested.vivado_image.as_deref().and_then(
+                    vw_api_types_versions::latest::Toolchain::of_image,
+                )
+            })
+            .unwrap_or_default();
+
         // Pin the images now rather than at reconcile time, so publishing a
         // newer image never changes what an existing environment boots. This
         // is also where an explicitly named image gets validated.
@@ -87,6 +100,7 @@ impl VwUserApi for UserApi {
             Some(
                 session
                     .resolve_images(
+                        &toolchain,
                         requested.vivado_image.as_deref(),
                         requested.helios_image.as_deref(),
                         requested.artifact_image.as_deref(),
@@ -95,6 +109,7 @@ impl VwUserApi for UserApi {
                     .inspect_err(|e| {
                         info!(log, "cannot resolve environment images";
                             "environment" => &name,
+                            "toolchain" => %toolchain,
                             "error" => %e,
                         );
                     })?,
@@ -136,7 +151,7 @@ impl VwUserApi for UserApi {
                 );
             })?;
 
-        db::create_environment(key, images, &ssh_key)?;
+        db::create_environment(key, toolchain, images, &ssh_key)?;
 
         // Provision it now rather than on the next tick.
         reconcile.notify_one();
