@@ -9,6 +9,7 @@ keywords = ["vhdl", "workspace", "dependency-management"]
 categories = ["development-tools", "command-line-utilities"]
 
 [dependencies]
+vw-toolchain = { path = "../../vw-toolchain" }
 schemars.workspace = true
 serde.workspace = true
 uuid.workspace = true

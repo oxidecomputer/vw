@@ -392,6 +392,102 @@ async fn environments_have_no_images_without_an_oxide_backend() {
 }
 
 #[tokio::test]
+async fn an_environment_has_the_toolchain_it_was_created_for() {
+    let dir = TempDir::new().expect("scratch directory");
+    let server = TestServer::start(&dir.path().join("vw-svc.redb")).await;
+
+    for (name, body, expected) in [
+        (
+            "newer",
+            serde_json::json!({
+                "toolchain": { "name": "vivado", "version": "2026.2" }
+            }),
+            "vivado 2026.2",
+        ),
+        // Said nothing, so it gets what everything was on before there was
+        // anything to say — whatever has been released since.
+        ("unsaid", serde_json::json!({}), "vivado 2025.1"),
+    ] {
+        let created = server
+            .request(
+                reqwest::Method::PUT,
+                "ferris",
+                &format!("/environment/{name}"),
+            )
+            .json(&body)
+            .send()
+            .await
+            .expect("create environment");
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let env: Environment = server
+            .get("ferris", name)
+            .await
+            .json()
+            .await
+            .expect("decode environment");
+        assert_eq!(env.toolchain.to_string(), expected);
+    }
+}
+
+/// A `vw` from before toolchains creates and reads environments exactly as it
+/// did, and what it creates has the release it has always meant.
+#[tokio::test]
+async fn a_client_from_before_toolchains_still_works() {
+    let dir = TempDir::new().expect("scratch directory");
+    let server = TestServer::start(&dir.path().join("vw-svc.redb")).await;
+
+    let created = server
+        .request(reqwest::Method::PUT, "ferris", "/environment/alpha")
+        .header("api-version", "7.0.0")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("create environment");
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let old: serde_json::Value = server
+        .request(reqwest::Method::GET, "ferris", "/environment/alpha")
+        .header("api-version", "7.0.0")
+        .send()
+        .await
+        .expect("get environment")
+        .json()
+        .await
+        .expect("decode environment");
+    assert_eq!(old["name"], "alpha");
+    assert!(old.get("toolchain").is_none(), "{old}");
+
+    let new: Environment = server
+        .get("ferris", "alpha")
+        .await
+        .json()
+        .await
+        .expect("decode environment");
+    assert_eq!(new.toolchain.to_string(), "vivado 2025.1");
+}
+
+#[tokio::test]
+async fn a_toolchain_vw_does_not_have_is_rejected() {
+    let dir = TempDir::new().expect("scratch directory");
+    let server = TestServer::start(&dir.path().join("vw-svc.redb")).await;
+
+    for toolchain in [
+        serde_json::json!({ "name": "quartus", "version": "24.3" }),
+        serde_json::json!({ "name": "vivado", "version": "latest" }),
+    ] {
+        let response = server
+            .request(reqwest::Method::PUT, "ferris", "/environment/alpha")
+            .json(&serde_json::json!({ "toolchain": toolchain }))
+            .send()
+            .await
+            .expect("create environment");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(server.environment_names("ferris").await.is_empty());
+}
+
+#[tokio::test]
 async fn naming_an_image_without_an_oxide_backend_is_rejected() {
     let dir = TempDir::new().expect("scratch directory");
     let server = TestServer::start(&dir.path().join("vw-svc.redb")).await;

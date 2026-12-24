@@ -10,6 +10,7 @@ categories = ["development-tools"]
 
 [dependencies]
 vw-core = { path = "../vw-core" }
+vw-toolchain = { path = "../vw-toolchain" }
 anodizer.workspace = true
 serde.workspace = true
 serde_json.workspace = true

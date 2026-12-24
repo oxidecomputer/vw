@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "vw-core",
     "vw-lib",
+    "vw-toolchain",
     "vw-cli",
     "vw-htcl",
     "vw-eda",

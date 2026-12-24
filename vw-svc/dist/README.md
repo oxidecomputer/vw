@@ -126,14 +126,14 @@ unreachable until it is recreated.
 
 ### Images come from the project, never the silo
 
-An image is named for the kind it boots — `vw-vivado-*`, `vw-helios-*`,
+An image is named for what it boots — `vw-vivado-2025-1-*`, `vw-helios-*`,
 `vw-artifact-*` — by whoever built it. Nothing in the name says which
 deployment it belongs to, so **the project is the only thing that does**. And
 they are not interchangeable: each carries the vw-agent this service talks to,
 and a second deployment exists precisely so that side of the API can differ.
 
-The failure is quiet. A kind left unnamed resolves to the *newest* image
-matching its prefix, so a deployment that could see another's images would
+The failure is quiet. An image left unnamed resolves to the *newest* one of
+what is needed, so a deployment that could see another's images would
 simply boot one. Nothing fails at create time — the instance comes up, and the
 agent inside answers a protocol the service on the other end does not speak.
 
@@ -143,14 +143,19 @@ visible in `oxide image list` but not in the project will not be picked, and
 naming it explicitly is refused. Image recycling is scoped the same way, so
 each deployment recycles only its own.
 
+For the vivado instance, what is needed includes the release: an environment is
+created for the toolchain its workspace's `vw.toml` names, and gets the newest
+image of *that*. A `vw-vivado-<datetime>` image, from before the release was in
+the name, is 2025.1. Recycling keeps the newest image of every release.
+
 Every start says which project that is:
 
 ```text
 booting only images in this deployment's project    project=vw-prod
 ```
 
-which is the first thing to check if environment creation fails with `no image
-matching 'vw-vivado-*' is visible to this service`.
+which is the first thing to check if environment creation fails with `this
+service has no image for vivado 2026.2` and that release has been shipped.
 
 Until the rack settings are uncommented, the service records environments and
 provisions nothing — which is what an unconfigured install should do, and what

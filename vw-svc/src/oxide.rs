@@ -11,9 +11,10 @@ use oxide::{
 use slog::{info, warn, Logger};
 use vw_api_types_versions::latest::{
     EnvironmentImages, ImageRef, KeptImage, OxideInstance, RecycledImage,
+    Toolchain,
 };
 
-use crate::reconciler::{InstanceKind, InstanceMap, UserInstance};
+use crate::reconciler::{InstanceMap, UserInstance};
 
 pub(crate) type OxideError = Error<types::Error>;
 
@@ -48,7 +49,7 @@ const CONNECT_TIMEOUT_SECS: u64 = 10;
 /// One size for every kind, because it is the images rather than the work that
 /// set the floor: the vivado image alone is 512 GiB and an instance's disk
 /// cannot be smaller than the image laid down on it. Cpu and memory do vary —
-/// see [`InstanceKind::shape`].
+/// see [`crate::reconciler::InstanceKind::shape`].
 const BOOT_DISK_GIB: u64 = 600;
 
 /// What marks an Oxide object as some vw service's.
@@ -240,10 +241,32 @@ pub(crate) enum ImageError {
     #[error("no image named '{0}' is visible to this service")]
     NoSuchImage(String),
     #[error(
-        "no image matching '{0}*' is visible to this service; \
+        "no {0} image is visible to this service; \
          name one explicitly to use a different image"
     )]
-    NoMatchingImage(String),
+    NoMatchingImage(ImageFamily),
+    #[error(
+        "this service has no image for {wanted}; it has {}",
+        if .available.is_empty() {
+            String::from("no toolchain images at all")
+        } else {
+            .available
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    )]
+    NoToolchainImage {
+        wanted: Toolchain,
+        available: Vec<Toolchain>,
+    },
+    #[error("image '{image}' carries {carries}, not the {wanted} asked for")]
+    WrongToolchain {
+        image: String,
+        carries: Toolchain,
+        wanted: Toolchain,
+    },
     // No `{0}`: log sites report this through `InlineErrorChain`, which
     // appends the source itself. See `PassError`.
     //
@@ -646,19 +669,22 @@ impl Session {
     /// Resolve the images an environment's instances should boot from.
     ///
     /// A name given explicitly must exist. A kind left unset resolves to the
-    /// newest image whose name starts with that kind's prefix.
+    /// newest image of its family, which for the vivado instance means the
+    /// newest that carries `toolchain`.
     pub(crate) async fn resolve_images(
         &self,
+        toolchain: &Toolchain,
         vivado: Option<&str>,
         helios: Option<&str>,
         artifact: Option<&str>,
     ) -> Result<EnvironmentImages, ImageError> {
         let images = self.image_facts().await?;
+        let toolchain = ImageFamily::Toolchain(toolchain.clone());
 
         Ok(EnvironmentImages {
-            vivado: choose_image(&images, InstanceKind::Vivado, vivado)?,
-            helios: choose_image(&images, InstanceKind::Helios, helios)?,
-            artifact: choose_image(&images, InstanceKind::Artifact, artifact)?,
+            vivado: choose_image(&images, &toolchain, vivado)?,
+            helios: choose_image(&images, &ImageFamily::Helios, helios)?,
+            artifact: choose_image(&images, &ImageFamily::Artifact, artifact)?,
         })
     }
 
@@ -1103,13 +1129,70 @@ fn parse_named(prefix: &str, name: &str) -> Option<UserInstance> {
     })
 }
 
-/// Pick the image for `kind`, either the one named or the newest match.
+/// Images that are successive builds of the same thing, so that the newest of
+/// them stands in for the rest.
+///
+/// An environment that does not name an image gets the newest of the family it
+/// needs. Each toolchain release is a family of its own: a new build of one
+/// supersedes the last build of that release, and says nothing about any
+/// other release.
+///
+/// These are vw's own images, built by `vw-cloud-images`, each of which has an
+/// agent already installed and enabled. A stock OS image will boot and answer
+/// ssh, but nothing will ever reach it through this service.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageFamily {
+    Toolchain(Toolchain),
+    Helios,
+    Artifact,
+}
+
+impl ImageFamily {
+    /// The family an image belongs to, or `None` for one that is not ours.
+    ///
+    /// The names are an interface with `vw-cloud-images`, which publishes
+    /// them. See [`Toolchain::of_image`] for the toolchain half of it.
+    fn of(image: &str) -> Option<Self> {
+        if image.starts_with("vw-helios-") {
+            Some(Self::Helios)
+        } else if image.starts_with("vw-artifact-") {
+            Some(Self::Artifact)
+        } else {
+            Toolchain::of_image(image).map(Self::Toolchain)
+        }
+    }
+}
+
+impl std::fmt::Display for ImageFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Toolchain(toolchain) => write!(f, "{toolchain}"),
+            Self::Helios => f.write_str("helios"),
+            Self::Artifact => f.write_str("artifact"),
+        }
+    }
+}
+
+/// Pick an image from `family`, either the one named or the newest.
 fn choose_image(
     images: &[ImageFacts],
-    kind: InstanceKind,
+    family: &ImageFamily,
     requested: Option<&str>,
 ) -> Result<ImageRef, ImageError> {
     if let Some(name) = requested {
+        // Somebody trying out an image called whatever they like is taken at
+        // their word about what is on it. One whose name says is not.
+        if let (ImageFamily::Toolchain(wanted), Some(carries)) =
+            (family, Toolchain::of_image(name))
+        {
+            if carries != *wanted {
+                return Err(ImageError::WrongToolchain {
+                    image: name.to_owned(),
+                    carries,
+                    wanted: wanted.clone(),
+                });
+            }
+        }
         return images
             .iter()
             .find(|image| image.name == name)
@@ -1122,11 +1205,20 @@ fn choose_image(
     // is a convention.
     images
         .iter()
-        .filter(|image| image.name.starts_with(kind.image_prefix()))
+        .filter(|image| ImageFamily::of(&image.name).as_ref() == Some(family))
         .max_by_key(|image| image.created)
         .map(ImageFacts::as_ref)
-        .ok_or_else(|| {
-            ImageError::NoMatchingImage(kind.image_prefix().to_owned())
+        .ok_or_else(|| match family {
+            ImageFamily::Toolchain(wanted) => ImageError::NoToolchainImage {
+                wanted: wanted.clone(),
+                available: images
+                    .iter()
+                    .filter_map(|image| Toolchain::of_image(&image.name))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            },
+            other => ImageError::NoMatchingImage(other.clone()),
         })
 }
 
@@ -1169,16 +1261,17 @@ pub(crate) struct RecyclePlan {
 /// an hour to rebuild, so this is written as four reasons to spare one rather
 /// than one reason to remove it. An image survives if any of them holds:
 ///
-/// - it is not one of ours — its name does not match an [`InstanceKind`]
-///   prefix — so the rack's base images are never this service's to reclaim;
+/// - it is not one of ours — its name puts it in no [`ImageFamily`] — so the
+///   rack's base images are never this service's to reclaim;
 /// - it is not in this service's project: a silo-scoped image is shared with
 ///   everyone, and who else boots it is not a question answerable from here;
-/// - it is the newest of its kind, decided by asking [`choose_image`] rather
-///   than by a second implementation of "newest" that could drift from it, so
-///   what an environment created a moment from now would boot is exactly what
-///   cannot be taken away;
+/// - it is the newest of its family, decided by asking [`choose_image`]
+///   rather than by a second implementation of "newest" that could drift from
+///   it, so what an environment created a moment from now would boot is
+///   exactly what cannot be taken away — for every toolchain release there is
+///   an image of, since a workspace may ask for any of them;
 /// - an environment names it, however old it is and however many newer
-///   images of its kind exist.
+///   images of its family exist.
 ///
 /// `in_use` maps an image id to the environments booting it, as `user/name`.
 pub(crate) fn plan_recycle(
@@ -1187,11 +1280,15 @@ pub(crate) fn plan_recycle(
 ) -> RecyclePlan {
     // Asked of the function that answers it when an environment is created,
     // over the same images, so the two cannot disagree about which image is
-    // the newest of a kind. A kind with no images has nothing to protect —
-    // and nothing to delete either.
-    let latest: std::collections::BTreeSet<uuid::Uuid> = InstanceKind::ALL
+    // the newest of a family. The families are whichever ones the images
+    // themselves belong to, so a release this code has never heard of is
+    // protected like any other.
+    let latest: std::collections::BTreeSet<uuid::Uuid> = images
         .iter()
-        .filter_map(|kind| choose_image(images, *kind, None).ok())
+        .filter_map(|image| ImageFamily::of(&image.name))
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+        .filter_map(|family| choose_image(images, family, None).ok())
         .map(|image| image.id)
         .collect();
 
@@ -1200,7 +1297,7 @@ pub(crate) fn plan_recycle(
         // Not named like one of ours, or not ours to reach: skipped rather
         // than reported, since a rack's image list is mostly this and burying
         // the few images the pass is about in it helps nobody.
-        if !is_ours(&image.name) || !image.in_project {
+        if ImageFamily::of(&image.name).is_none() || !image.in_project {
             continue;
         }
 
@@ -1230,13 +1327,6 @@ fn facts(image: &types::Image) -> ImageFacts {
         in_project: image.project_id.is_some(),
         created: image.time_created,
     }
-}
-
-/// Whether an image is one this service publishes and boots.
-fn is_ours(name: &str) -> bool {
-    InstanceKind::ALL
-        .iter()
-        .any(|kind| name.starts_with(kind.image_prefix()))
 }
 
 /// The fields of an `InstanceCreate` the reconciler does not set.
@@ -1274,6 +1364,7 @@ fn bad_name(e: impl std::fmt::Display) -> OxideError {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::reconciler::InstanceKind;
     use uuid::Uuid;
 
     fn listed(name: &str) -> (String, Uuid, types::InstanceState) {
@@ -1745,6 +1836,7 @@ mod recycle_test {
     use super::*;
     use std::collections::BTreeMap;
     use uuid::Uuid;
+    use vw_api_types_versions::latest::ToolchainName;
 
     /// An image in this service's project, `minutes` after the epoch.
     fn ours(name: &str, minutes: i64) -> ImageFacts {
@@ -1791,12 +1883,16 @@ mod recycle_test {
     /// The guarantee: whatever else happens, the image an environment created
     /// a moment from now would boot is still there afterwards.
     #[test]
-    fn the_newest_of_each_kind_is_never_deleted() {
+    fn the_newest_of_each_family_is_never_deleted() {
         let images = a_rack();
         let plan = plan_recycle(&images, &BTreeMap::new());
 
-        for kind in InstanceKind::ALL {
-            let newest = choose_image(&images, kind, None)
+        for family in [
+            ImageFamily::Toolchain(Toolchain::default()),
+            ImageFamily::Helios,
+            ImageFamily::Artifact,
+        ] {
+            let newest = choose_image(&images, &family, None)
                 .expect("this rack has one of each kind");
             assert!(
                 !plan.delete.iter().any(|i| i.id == newest.id),
@@ -1903,12 +1999,108 @@ mod recycle_test {
             ours("vw-helios-20260806220915", 7),
             ours("vw-helios-20260806220915", 7),
         ];
-        let would_boot = choose_image(&images, InstanceKind::Helios, None)
+        let would_boot = choose_image(&images, &ImageFamily::Helios, None)
             .expect("one of them wins");
 
         let plan = plan_recycle(&images, &BTreeMap::new());
 
         assert_eq!(plan.delete.len(), 1, "the other one goes");
         assert!(!plan.delete.iter().any(|i| i.id == would_boot.id));
+    }
+
+    fn vivado(version: &str) -> Toolchain {
+        Toolchain {
+            name: ToolchainName::Vivado,
+            version: version.parse().expect("a version"),
+        }
+    }
+
+    /// A rack part way through a move to a new release: images of both, the
+    /// new release's being the newer, and one from before names said.
+    fn a_rack_moving_release() -> Vec<ImageFacts> {
+        vec![
+            ours("vw-vivado-20260901000000", 1),
+            ours("vw-vivado-2025-1-20261201000000", 2),
+            ours("vw-vivado-2026-2-20261201000000", 3),
+            ours("vw-vivado-2026-2-20261224000000", 4),
+        ]
+    }
+
+    /// The point of toolchains: a newer image of another release is not a
+    /// newer image.
+    #[test]
+    fn a_release_gets_the_newest_image_of_that_release() {
+        let images = a_rack_moving_release();
+        for (version, expected) in [
+            ("2025.1", "vw-vivado-2025-1-20261201000000"),
+            ("2026.2", "vw-vivado-2026-2-20261224000000"),
+        ] {
+            let family = ImageFamily::Toolchain(vivado(version));
+            let chosen = choose_image(&images, &family, None).unwrap();
+            assert_eq!(chosen.name, expected);
+        }
+    }
+
+    /// Deploying this before any new image has been built must leave the
+    /// images already there usable.
+    #[test]
+    fn an_image_from_before_names_said_serves_the_default_release() {
+        let images = vec![ours("vw-vivado-20260901000000", 1)];
+        let family = ImageFamily::Toolchain(Toolchain::default());
+        let chosen = choose_image(&images, &family, None).unwrap();
+        assert_eq!(chosen.name, "vw-vivado-20260901000000");
+    }
+
+    #[test]
+    fn a_release_with_no_image_is_refused_naming_what_there_is() {
+        let family = ImageFamily::Toolchain(vivado("2027.1"));
+        let refused = choose_image(&a_rack_moving_release(), &family, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused,
+            "this service has no image for vivado 2027.1; \
+             it has vivado 2025.1, vivado 2026.2",
+        );
+    }
+
+    #[test]
+    fn a_named_image_of_another_release_is_refused() {
+        let mut images = a_rack_moving_release();
+        images.push(ours("my-experiment", 5));
+        let family = ImageFamily::Toolchain(vivado("2025.1"));
+
+        assert!(matches!(
+            choose_image(
+                &images,
+                &family,
+                Some("vw-vivado-2026-2-20261224000000"),
+            ),
+            Err(ImageError::WrongToolchain { .. }),
+        ));
+        // Nothing in this one's name to contradict what was asked for.
+        assert!(choose_image(&images, &family, Some("my-experiment")).is_ok());
+    }
+
+    /// A release nobody happens to be using today is still one a branch may
+    /// ask for tomorrow.
+    #[test]
+    fn every_release_keeps_its_newest_image() {
+        let plan = plan_recycle(&a_rack_moving_release(), &BTreeMap::new());
+
+        assert_eq!(
+            names(&plan.delete),
+            [
+                "vw-vivado-20260901000000",
+                "vw-vivado-2026-2-20261201000000"
+            ],
+        );
+        assert_eq!(
+            kept_names(&plan.keep),
+            [
+                "vw-vivado-2025-1-20261201000000",
+                "vw-vivado-2026-2-20261224000000",
+            ],
+        );
     }
 }

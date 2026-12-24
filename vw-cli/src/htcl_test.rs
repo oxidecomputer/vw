@@ -586,6 +586,7 @@ async fn spawn_backend(
         info_with_stack,
         rpc_handler: Some(rpc_handler),
         auto_project,
+        toolchain: vw_lib::declared_toolchain(ws),
         raw_log,
         ..Default::default()
     })

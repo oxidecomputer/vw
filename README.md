@@ -376,11 +376,46 @@ vw cloud admin list                 # every environment, for administrators
 
 Every command that takes an environment takes it as an optional argument,
 falling back to `$VW_ENV`, then to `vw-cloud.toml`, then to your only
-environment. `vw cloud create` and `vw cloud delete` are the exceptions: both
+environment, then to the only one with the workspace's
+[toolchain](#toolchain). `vw cloud create` and `vw cloud delete` are the exceptions: both
 name what they act on, because inferring it is meaningless for one and
 dangerous for the other.
 
 Running the service is documented in [`vw-svc/dist/`](vw-svc/dist).
+
+### Toolchain
+
+`vw.toml` says which vendor toolchain a workspace builds with, and at which
+release:
+
+```toml
+[toolchain]
+name = "vivado"
+version = "2026.2"
+```
+
+It is part of the tree, so it moves with the branch: one that has been ported
+to a new release and one that has not each build with their own. A workspace
+that does not say builds with vivado 2025.1 in the cloud. That default is fixed
+and will not follow new releases. Only the workspace being built counts; a
+dependency's `[toolchain]` is ignored.
+
+An environment is created for one toolchain and keeps it for life. `vw cloud
+create` takes it from the workspace it is run in, and `vw cloud list` shows it.
+Working on branches of two releases means having an environment for each:
+
+```sh
+git switch vivado-2026.2
+vw cloud create my-env-2026 --wait
+```
+
+`vw` refuses to build in an environment that has a different toolchain, and
+names the ones that have the right one. `vw driver` commands and `vw cloud
+sync` do not check, because they do not run it.
+
+A `--local` build is checked too, against the Vivado that starts, if the
+workspace declares a toolchain. Set `$VW_VIVADO` to use one that is not first
+on `PATH`.
 
 ## Dependencies
 

@@ -162,6 +162,11 @@ pub struct VivadoConfig {
     /// Composes with `@test(dedicated-eda part=…)` where the test
     /// runner overrides the part for isolated tests.
     pub auto_project: Option<AutoProject>,
+    /// The toolchain the workspace asks for. Spawning fails if the Vivado
+    /// that starts is some other release, rather than building with it.
+    ///
+    /// `None` accepts whatever is installed.
+    pub toolchain: Option<vw_lib::Toolchain>,
 }
 
 /// Auto-created in-memory Vivado project. Materialized inside
@@ -565,6 +570,22 @@ impl VivadoBackend {
                     BackendError::Worker(format!("probing Vivado edition: {e}"))
                 })?;
             backend.lab = probe.value.trim() == "0";
+        }
+        // Asked of the Vivado that started rather than worked out from its
+        // path: `$VW_VIVADO` may be a wrapper or a symlink, and an update
+        // changes the release without moving the install. Before the project
+        // is opened, because a newer Vivado upgrades what it opens.
+        //
+        // Not for the Lab Edition, which builds nothing.
+        if let (Some(wanted), false) = (&config.toolchain, backend.lab) {
+            use vw_eda::EdaBackend as _;
+            let reported =
+                backend.eval("version -short").await.map_err(|e| {
+                    BackendError::Worker(format!(
+                        "asking Vivado its version: {e}"
+                    ))
+                })?;
+            check_toolchain(wanted, reported.value.trim(), &vivado_path)?;
         }
         // Auto-create (or reopen) the Vivado project if the caller
         // specified one. Runs BEFORE we return to the caller so the
@@ -2094,6 +2115,28 @@ fn with_trailing_newline(s: &str) -> String {
     }
 }
 
+/// Refuse a Vivado that is not the release the workspace asks for.
+fn check_toolchain(
+    wanted: &vw_lib::Toolchain,
+    reported: &str,
+    vivado: &std::path::Path,
+) -> Result<(), BackendError> {
+    // Exhaustive so that another vendor's toolchain has to be considered
+    // here: this backend can only ever satisfy its own.
+    match wanted.name {
+        vw_lib::ToolchainName::Vivado => {}
+    }
+    if wanted.is_satisfied_by(reported) {
+        return Ok(());
+    }
+    Err(BackendError::Worker(format!(
+        "this workspace builds with {wanted}, but {} is vivado {reported}; \
+         put the right one first on PATH, point $VW_VIVADO at it, or change \
+         `[toolchain]` in vw.toml",
+        vivado.display(),
+    )))
+}
+
 pub(crate) fn resolve_vivado(
     config: &VivadoConfig,
 ) -> Result<PathBuf, BackendError> {
@@ -2129,9 +2172,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        classify_chunk_for_sink, classify_vivado_message_line, is_vw_log_chunk,
-        PtyClassifier, StreamKind,
+        check_toolchain, classify_chunk_for_sink, classify_vivado_message_line,
+        is_vw_log_chunk, PtyClassifier, StreamKind,
     };
+
+    #[test]
+    fn a_vivado_of_another_release_is_refused() {
+        let wanted = vw_lib::Toolchain::default();
+        let vivado = std::path::Path::new("/opt/2026.2/Vivado/bin/vivado");
+
+        assert!(check_toolchain(&wanted, "2025.1", vivado).is_ok());
+        assert!(check_toolchain(&wanted, "2025.1.1", vivado).is_ok());
+
+        // Names what was wanted, what was found, and where.
+        let refused = check_toolchain(&wanted, "2026.2", vivado)
+            .unwrap_err()
+            .to_string();
+        for part in ["vivado 2025.1", "vivado 2026.2", "/opt/2026.2"] {
+            assert!(refused.contains(part), "{refused}");
+        }
+    }
 
     fn classifier(window_ms: u64) -> PtyClassifier {
         PtyClassifier::new(Duration::from_millis(window_ms))
