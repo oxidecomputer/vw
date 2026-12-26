@@ -23,6 +23,13 @@ package require json
 
 namespace eval ::vw {
     variable protocol_sock {}
+    # The pid of the Vivado process that owns the protocol socket.
+    # `fork_vivado` children (Vivado 2026.x synth_design forks one per
+    # partition during technology mapping) inherit this interpreter,
+    # our `puts` / send_msg_id overrides and `capturing`, but close
+    # their inherited fds first, the socket among them. See
+    # `stream_stdout`.
+    variable shim_pid [pid]
     # The eval id currently being processed. `puts` writes that would
     # go to stdout while `capturing` is set are forwarded immediately
     # as `{"id":N,"stream":"stdout","data":...}` notifications tagged
@@ -161,6 +168,15 @@ proc ::vw::json_string {value} {
 # `stream` field (and absence of `ok`).
 proc ::vw::stream_stdout {id data} {
     variable protocol_sock
+    # In a forked child the socket is closed (and is the parent's
+    # anyway). Writing to it raises a Tcl error that ends the child
+    # with status 1 at its first `puts`; synth_design's parent then
+    # waits forever for the child's result. The child's stdout is the
+    # log file fork_vivado gave it, so write there.
+    if {[pid] != $::vw::shim_pid} {
+        ::vw::real_puts -nonewline stdout $data
+        return
+    }
     set j [::vw::json_string $data]
     ::vw::real_puts $protocol_sock \
         "{\"id\":$id,\"stream\":\"stdout\",\"data\":$j}"
