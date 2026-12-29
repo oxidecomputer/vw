@@ -37,7 +37,7 @@ use crate::worker::VivadoConfig;
 
 /// Bumped whenever [`job_tcl`] changes what a checkpoint contains, so
 /// checkpoints built the old way are not reused.
-const RECIPE: &str = "ip-checkpoint-1";
+const RECIPE: &str = "ip-checkpoint-2";
 
 /// Where a session's IP checkpoints live, under its build directory.
 const CHECKPOINT_DIR: &str = "ip-checkpoints";
@@ -211,7 +211,7 @@ pub(crate) async fn synthesize(
                 let _ = std::fs::remove_file(stale);
             }
             let (setup, steps) =
-                job_tcl(&module.name, &xpr, &project.part, &dcp, &stub);
+                job_tcl(&module, &xpr, &project.part, &dcp, &stub);
             todo.push((
                 module.name.clone(),
                 dcp.clone(),
@@ -299,28 +299,45 @@ pub(crate) async fn synthesize(
     Ok(done)
 }
 
-/// What a module's worker evaluates, in order: opening the project, then
-/// building the module.
+/// What a module's worker evaluates, in order: setting up a project for
+/// the module alone, then building it.
+///
+/// The project is an in-memory one holding only this module, as Vivado's
+/// own out-of-context IP runs do, not the design's project opened read
+/// only. Vivado 2026.2 ends an out-of-context `synth_design` with a NoC
+/// check (Vivado 12-29079) of the project's top: in the design's project
+/// that is the design's top, to which every other IP module is an
+/// unresolved instance, a critical warning (DRC MODNOC-4) per module in
+/// every job. A read-only project's top can't be changed. Here the module
+/// is the only top there is.
+///
+/// `parent.project_path` names the project the module comes from. Without
+/// it Vivado takes an XCI read from outside its project to have moved and
+/// its output products to be stale (Project 1-5563); with it, the module's
+/// output products are used where its project generated them.
 fn job_tcl(
-    module: &str,
+    module: &Module,
     xpr: &Path,
     part: &str,
     dcp: &Path,
     stub: &Path,
 ) -> (Vec<String>, Vec<String>) {
+    let read = match module.kind {
+        Kind::BlockDesign => "read_bd",
+        Kind::Xci => "read_ip",
+    };
     let open = vec![
-        // Project-mode synthesis of one module still reads every IP's
-        // scoped constraints, and reports each one whose module isn't under
-        // the top it is synthesizing. In a job that synthesizes a single IP
-        // that is every other IP's, by construction: a module of this IP's
-        // own would be found. Expected, so not a critical warning here.
-        "set_msg_config -id {Constraints 18-5119} -new_severity INFO\n\
-         set_msg_config -id {Designutils 20-1280} -new_severity INFO"
-            .to_string(),
-        format!("open_project -read_only {}", tcl_word(xpr)),
+        format!("create_project -in_memory -part {part}"),
+        format!(
+            "set_property parent.project_path {} [current_project]",
+            tcl_word(xpr)
+        ),
+        "set_property target_language VHDL [current_project]".to_string(),
+        format!("{read} {}", tcl_word(&module.source)),
     ];
+    let name = &module.name;
     let build = vec![
-        format!("synth_design -top {module} -part {part} -mode out_of_context"),
+        format!("synth_design -top {name} -part {part} -mode out_of_context"),
         format!("write_checkpoint -force {}", tcl_word(dcp)),
         // Written last: a stub means the checkpoint before it is whole.
         format!("write_vhdl -force -mode synth_stub {}", tcl_word(stub)),
@@ -454,14 +471,44 @@ mod test {
     #[test]
     fn the_job_writes_its_stub_last() {
         let (open, build) = job_tcl(
-            "cips",
+            &Module {
+                name: "cips".into(),
+                kind: Kind::BlockDesign,
+                source: "/p/x.srcs/sources_1/bd/cips/cips.bd".into(),
+            },
             Path::new("/p/x.xpr"),
             "xcvp1202-vsva2785-3HP-e-S",
             Path::new("/o/cips.dcp"),
             Path::new("/o/cips_stub.vhdl"),
         );
-        assert!(open.last().unwrap().starts_with("open_project -read_only"));
+        assert!(open[0].starts_with("create_project -in_memory"));
+        assert!(open
+            .iter()
+            .any(|c| c.contains("parent.project_path {/p/x.xpr}")));
+        assert_eq!(
+            open.last().unwrap(),
+            "read_bd {/p/x.srcs/sources_1/bd/cips/cips.bd}"
+        );
         assert!(build[0].contains("-mode out_of_context"));
         assert!(build.last().unwrap().contains("synth_stub"));
+    }
+
+    #[test]
+    fn an_xci_is_read_as_ip() {
+        let (open, _) = job_tcl(
+            &Module {
+                name: "clk_eth".into(),
+                kind: Kind::Xci,
+                source: "/p/x.srcs/sources_1/ip/clk_eth/clk_eth.xci".into(),
+            },
+            Path::new("/p/x.xpr"),
+            "xcvp1202-vsva2785-3HP-e-S",
+            Path::new("/o/clk_eth.dcp"),
+            Path::new("/o/clk_eth_stub.vhdl"),
+        );
+        assert_eq!(
+            open.last().unwrap(),
+            "read_ip {/p/x.srcs/sources_1/ip/clk_eth/clk_eth.xci}"
+        );
     }
 }
