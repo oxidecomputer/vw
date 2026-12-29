@@ -9,7 +9,7 @@
 //! so a slow boot or a slow shutdown never blocks reconciliation of anything
 //! else.
 
-use std::{fmt::Display, str::FromStr, time::Duration};
+use std::{collections::BTreeSet, fmt::Display, str::FromStr, time::Duration};
 
 use crate::{
     db::{self, list_all_environment_instances, ListError},
@@ -69,7 +69,7 @@ impl InstanceReconciler {
 
         let target = list_all_environment_instances()?;
         let current = session.get_instances().await?;
-        let plan = self.plan(&target, &current, log);
+        let mut plan = self.plan(&target, &current, log);
 
         // Every environment's key, on every pass, rather than only the ones
         // whose instances are about to be made. The silo key list is not
@@ -86,6 +86,14 @@ impl InstanceReconciler {
         // creates when it lived there: an environment's three instances share
         // one key, and racing to register it is how two of them fail.
         session.ensure_ssh_keys(&target, log).await?;
+
+        // Before the status is written, because that is what marks a create as
+        // asked for, and after that a disk can no longer be told apart from
+        // the create's own.
+        let blocked = session
+            .clear_stale_disks(&plan.first_creates(), log)
+            .await?;
+        plan.hold_creates(&blocked);
 
         // Before acting, not after: the writes describe state read at the top
         // of this pass, and `execute` can spend a long time waiting on the
@@ -137,6 +145,21 @@ impl InstanceReconciler {
         for pair in diff.common.iter() {
             let (current, target) = (pair.before(), pair.after());
 
+            // A create is always recorded before it is requested, so an
+            // instance whose environment has nothing recorded was not made for
+            // that environment. It belongs to an earlier one of the same name,
+            // deleted and recreated before the instance was gone. Keeping it
+            // would hand the new environment the old one's disk, image and
+            // ssh key, so finish tearing it down; the create follows once the
+            // name is free.
+            if target.oxide_instance.is_none() {
+                info!(log, "instance belongs to a previous environment";
+                    "instance" => current.oxide_instance_name(),
+                );
+                to_destroy.insert_overwrite((*current).clone());
+                continue;
+            }
+
             // Take the db's record for the image, and the rack's for the
             // state: acting on what the db last wrote would mean starting
             // instances that are already up.
@@ -146,49 +169,34 @@ impl InstanceReconciler {
 
             if !same_state(&target.oxide_instance, &current.oxide_instance) {
                 status_updates.push(StatusUpdate {
-                    user: current.user.clone(),
-                    environment: current.environment.clone(),
-                    kind: current.kind,
+                    instance: (*target).clone(),
                     oxide_instance: current.oxide_instance.clone(),
                 });
             }
         }
 
         for instance in diff.added.iter() {
-            match instance.oxide_instance.as_ref() {
-                // The db names an instance id the rack no longer has. Clear
-                // it, or the db goes on advertising something that does not
-                // resolve.
-                Some(recorded) if recorded.id.is_some() => {
-                    status_updates.push(StatusUpdate {
-                        user: instance.user.clone(),
-                        environment: instance.environment.clone(),
-                        kind: instance.kind,
-                        oxide_instance: None,
-                    });
-                }
-                // A create already asked for and not yet seen to land. Leave
-                // the marker be; it is the only sign of life there is until
-                // the rack starts reporting the instance.
-                Some(_) => {}
-                // About to be asked for. Record that now rather than after the
-                // request comes back: the control plane takes long enough that
-                // an environment would otherwise sit there looking like
-                // nothing had happened.
-                None => {
-                    status_updates.push(StatusUpdate {
-                        user: instance.user.clone(),
-                        environment: instance.environment.clone(),
-                        kind: instance.kind,
-                        oxide_instance: Some(OxideInstance {
-                            id: None,
-                            state: oxide::types::InstanceState::Creating,
-                            external_ip: None,
-                            internal_ip: None,
-                        }),
-                    });
-                }
+            // A create already asked for and not yet seen to land. Leave the
+            // marker be; it is the only sign of life there is until the rack
+            // starts reporting the instance.
+            if instance.oxide_instance.is_some() && !instance.exists_on_rack() {
+                continue;
             }
+            // About to be asked for, either for the first time or because the
+            // rack no longer has the instance the db names. Record that now
+            // rather than after the request comes back: the control plane takes
+            // long enough that an environment would otherwise sit there looking
+            // like nothing had happened. It is also what lets the next pass
+            // recognize the instance as this environment's own.
+            status_updates.push(StatusUpdate {
+                instance: (*instance).clone(),
+                oxide_instance: Some(OxideInstance {
+                    id: None,
+                    state: oxide::types::InstanceState::Creating,
+                    external_ip: None,
+                    internal_ip: None,
+                }),
+            });
         }
 
         if !to_create.is_empty()
@@ -541,9 +549,9 @@ pub(crate) type InstanceMap = IdOrdMap<UserInstance>;
 
 /// A db record that no longer matches the rack.
 struct StatusUpdate {
-    user: String,
-    environment: String,
-    kind: InstanceKind,
+    /// The db's side of the instance, whose key says which environment of
+    /// this name the update was worked out for.
+    instance: UserInstance,
     oxide_instance: Option<OxideInstance>,
 }
 
@@ -555,6 +563,28 @@ pub struct PassAction {
 }
 
 impl PassAction {
+    /// The instances this pass would create that have never been asked for.
+    fn first_creates(&self) -> BTreeSet<String> {
+        self.to_create
+            .iter()
+            .filter(|instance| instance.oxide_instance.is_none())
+            .map(UserInstance::oxide_instance_name)
+            .collect()
+    }
+
+    /// Leave these instances for a later pass.
+    ///
+    /// Their status updates go too: recording a create that is not going to be
+    /// requested would claim whatever is in its way as its own.
+    fn hold_creates(&mut self, names: &BTreeSet<String>) {
+        for name in names {
+            self.to_create.remove(name.as_str());
+        }
+        self.status_updates.retain(|update| {
+            !names.contains(&update.instance.oxide_instance_name())
+        });
+    }
+
     async fn execute(
         &self,
         session: &ox::Session,
@@ -628,35 +658,21 @@ impl PassAction {
     /// land is not a reason to abandon the rest of the update.
     fn write_status(&self, log: &Logger) {
         for update in &self.status_updates {
+            let instance = &update.instance;
             let key = UserEnvironmentPathParam {
-                user: update.user.clone(),
-                name: update.environment.clone(),
+                user: instance.user.clone(),
+                name: instance.environment.clone(),
             };
-            let mut environment = match db::get_environment_status(key.clone())
-            {
-                Ok(environment) => environment,
-                Err(e) => {
-                    warn!(log, "cannot read environment to update status";
-                        "user" => &update.user,
-                        "environment" => &update.environment,
-                        InlineErrorChain::new(&e),
-                    );
-                    continue;
-                }
-            };
-
-            let slot = match update.kind {
-                InstanceKind::Vivado => &mut environment.vivado_instance,
-                InstanceKind::Helios => &mut environment.helios_instance,
-                InstanceKind::Artifact => &mut environment.artifact_instance,
-            };
-            *slot = update.oxide_instance.clone();
-
-            if let Err(e) = db::update_environment_status(key, environment) {
+            if let Err(e) = db::update_instance_status(
+                key,
+                instance.public_key.as_deref(),
+                instance.kind,
+                update.oxide_instance.clone(),
+            ) {
                 warn!(log, "cannot record instance state";
-                    "user" => &update.user,
-                    "environment" => &update.environment,
-                    "kind" => %update.kind,
+                    "user" => &instance.user,
+                    "environment" => &instance.environment,
+                    "kind" => %instance.kind,
                     InlineErrorChain::new(&e),
                 );
             }
@@ -779,8 +795,12 @@ mod test {
 
     #[test]
     fn instances_on_both_sides_are_kept_running() {
-        let target =
-            map([instance("ferris", "alpha", InstanceKind::Vivado, None)]);
+        let target = map([instance(
+            "ferris",
+            "alpha",
+            InstanceKind::Vivado,
+            Some(InstanceState::Running),
+        )]);
         let current = map([instance(
             "ferris",
             "alpha",
@@ -797,6 +817,69 @@ mod test {
         // the executor can tell a stopped instance from a running one.
         let instance = plan.ensure_running.iter().next().unwrap();
         assert!(instance.is_stopped());
+    }
+
+    #[test]
+    fn a_recreated_environment_does_not_adopt_the_old_instance() {
+        // Deleted and recreated before the old instance was gone, at every
+        // point on its way down.
+        for state in [
+            InstanceState::Running,
+            InstanceState::Stopping,
+            InstanceState::Stopped,
+        ] {
+            let target =
+                map([instance("ferris", "alpha", InstanceKind::Vivado, None)]);
+            let current = map([instance(
+                "ferris",
+                "alpha",
+                InstanceKind::Vivado,
+                Some(state),
+            )]);
+            let plan = reconciler().plan(&target, &current, &log());
+
+            assert!(plan.ensure_running.is_empty(), "{state:?}");
+            assert!(plan.to_create.is_empty(), "the name is still taken");
+            // Nothing recorded, or the next pass would adopt it after all.
+            assert!(plan.status_updates.is_empty(), "{state:?}");
+            // With the live state, which decides between stop and delete.
+            let doomed = plan.to_destroy.iter().next().unwrap();
+            assert_eq!(doomed.oxide_instance.as_ref().unwrap().state, state);
+        }
+    }
+
+    #[test]
+    fn a_create_with_a_disk_in_its_way_is_held_without_a_trace() {
+        let target = map([
+            instance("ferris", "alpha", InstanceKind::Vivado, None),
+            instance("ferris", "alpha", InstanceKind::Helios, None),
+        ]);
+        let mut plan = reconciler().plan(&target, &InstanceMap::new(), &log());
+        assert_eq!(plan.first_creates().len(), 2);
+
+        let held = String::from("vwsvc-test-ferris-alpha-vivado");
+        plan.hold_creates(&BTreeSet::from([held]));
+
+        assert_eq!(plan.to_create.len(), 1);
+        assert_eq!(plan.status_updates.len(), 1);
+        assert_eq!(plan.status_updates[0].instance.kind, InstanceKind::Helios);
+    }
+
+    #[test]
+    fn a_create_already_asked_for_keeps_its_disk() {
+        let mut pending =
+            instance("ferris", "alpha", InstanceKind::Vivado, None);
+        pending.oxide_instance = Some(OxideInstance {
+            id: None,
+            state: InstanceState::Creating,
+            external_ip: None,
+            internal_ip: None,
+        });
+        let plan =
+            reconciler().plan(&map([pending]), &InstanceMap::new(), &log());
+
+        assert_eq!(plan.to_create.len(), 1);
+        assert!(plan.first_creates().is_empty());
     }
 
     #[test]
@@ -841,7 +924,7 @@ mod test {
     }
 
     #[test]
-    fn an_instance_the_rack_has_lost_has_its_record_cleared() {
+    fn an_instance_the_rack_has_lost_is_recorded_as_being_recreated() {
         // The db still names an instance id, but nothing on the rack answers
         // to it any more.
         let target = map([instance(
@@ -854,7 +937,13 @@ mod test {
 
         assert_eq!(plan.to_create.len(), 1);
         assert_eq!(plan.status_updates.len(), 1);
-        assert!(plan.status_updates[0].oxide_instance.is_none());
+
+        // The stale id goes, but not the record: the replacement is asked for
+        // on this same pass, and with nothing recorded the next one would take
+        // it for a previous environment's and destroy it.
+        let recorded = plan.status_updates[0].oxide_instance.as_ref().unwrap();
+        assert!(recorded.id.is_none());
+        assert_eq!(recorded.state, InstanceState::Creating);
     }
 
     #[test]
