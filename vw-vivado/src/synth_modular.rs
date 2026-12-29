@@ -203,6 +203,10 @@ fn user_tcl(
         // can't fill — is where they're resolved. Not a critical warning
         // here.
         "set_msg_config -id {Project 1-486} -new_severity INFO".to_string(),
+        // 2026.2's synth_design validates the NoC at design entry, and
+        // fails to on every black box it finds there. Link validates the
+        // whole design's NoC instead, where nothing is missing.
+        "set_msg_config -id {DRC MODNOC-4} -new_severity INFO".to_string(),
     ];
     for (lib, files) in &sources.dependencies {
         tcl.push(format!(
@@ -252,6 +256,16 @@ fn user_tcl(
 
 /// Link `edif` against the IP checkpoints, constrain it, and write the
 /// stage's checkpoint.
+///
+/// The user logic is linked alone, its IP still black boxes, and each box
+/// is then filled with `read_checkpoint -cell` from the checkpoint whose
+/// top module has its name. Linking the checkpoints in with `add_files`
+/// and `link_design` replays some of an IP's constraints at the wrong
+/// scope: a checkpoint writes a constraint after `current_instance -quiet`
+/// with names from its own top, and link applies those from the design's
+/// top. Vivado 2026.2 makes that a critical warning (the DCMAC's
+/// `set_false_path` on its core resets); 2025.1 dropped them quietly.
+/// `read_checkpoint -cell` applies them under the cell.
 fn link_tcl(
     top: &str,
     part: &str,
@@ -267,20 +281,57 @@ fn link_tcl(
          read_edif {}",
         tcl_word(edif)
     )];
-    let dcps: Vec<&Path> = ip.iter().map(|m| m.dcp.as_path()).collect();
-    if !dcps.is_empty() {
-        tcl.push(format!("add_files [list {}]", tcl_list(&dcps)));
-    }
-    if !synth_constraints.is_empty() {
-        tcl.push(format!("read_xdc [list {}]", tcl_list(synth_constraints)));
-    }
-    // Link fills each black box from the checkpoint whose top module has
-    // its name.
+    // Until they're filled the black boxes are expected; the check after
+    // the fill fails on any left.
+    tcl.push(
+        "set_msg_config -id {Project 1-486} -new_severity INFO".to_string(),
+    );
     tcl.push(format!("link_design -top {top} -part {part}"));
+    let dcps = ip
+        .iter()
+        .map(|m| format!("  {} {}", m.name, tcl_word(&m.dcp)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Names, not cell objects: read_checkpoint invalidates those.
+    tcl.push(format!(
+        "set ::vw_dcps {{\n{dcps}\n}}\n\
+         set ::vw_fills {{}}\n\
+         foreach c [get_cells -quiet -hierarchical -filter {{IS_BLACKBOX == TRUE}}] {{\n  \
+           lappend ::vw_fills [get_property NAME $c] [get_property REF_NAME $c]\n\
+         }}\n\
+         foreach {{cell ref}} $::vw_fills {{\n  \
+           if {{[dict exists $::vw_dcps $ref]}} {{\n    \
+             read_checkpoint -cell $cell [dict get $::vw_dcps $ref]\n  \
+           }}\n\
+         }}"
+    ));
+    tcl.push(
+        "reset_msg_config -id {Project 1-486} -default_severity".to_string(),
+    );
     tcl.push(
         "set bbs [get_cells -quiet -hierarchical -filter {IS_BLACKBOX == TRUE}]\n\
          if {[llength $bbs] > 0} {\n  \
            error \"black boxes no IP checkpoint filled: $bbs\"\n\
+         }"
+        .to_string(),
+    );
+    // After the fill: they name clocks the IP creates.
+    if !synth_constraints.is_empty() {
+        tcl.push(format!("read_xdc [list {}]", tcl_list(synth_constraints)));
+    }
+    // The NoC checks the user logic's synthesis couldn't make, on the
+    // whole design: the MODNOC rules `validate_noc` runs. Not
+    // `validate_noc` itself, which after `read_checkpoint -cell` rereads
+    // a temporary file the fill has already deleted and raises a critical
+    // warning of its own (2026.2). 2025.1 may have no MODNOC rules.
+    tcl.push(
+        "set checks [get_drc_checks -quiet MODNOC*]\n\
+         if {[llength $checks] > 0} {\n  \
+           report_drc -name vw_modnoc -checks $checks\n  \
+           set v [get_drc_violations -quiet -name vw_modnoc]\n  \
+           if {[llength $v] > 0} {\n    \
+             error \"the linked design fails [llength $v] NoC check(s): $v\"\n  \
+           }\n\
          }"
         .to_string(),
     );
@@ -480,10 +531,14 @@ mod test {
             "{tcl}"
         );
         assert!(!tcl.contains("-no_iobuf"), "{tcl}");
+        let modnoc = tcl
+            .find("set_msg_config -id {DRC MODNOC-4} -new_severity INFO")
+            .expect("MODNOC-4 demoted");
+        assert!(modnoc < tcl.find("synth_design").unwrap(), "{tcl}");
     }
 
     #[test]
-    fn link_fails_on_unfilled_black_boxes_and_writes_the_checkpoint_last() {
+    fn link_fills_each_black_box_then_constrains_and_checks_the_noc() {
         let tcl = link_tcl(
             "top",
             "p",
@@ -496,15 +551,26 @@ mod test {
             )],
             Path::new("/s/top.dcp"),
         );
-        let link = tcl
-            .iter()
-            .position(|t| t.starts_with("link_design"))
-            .unwrap();
-        assert!(tcl[link + 1].contains("IS_BLACKBOX"));
-        assert!(tcl
-            .iter()
-            .any(|t| t
-                .contains("xpm_cdc_gray {/x/xpm_cdc/tcl/xpm_cdc_gray.tcl}")));
+        let at = |what: &str| {
+            tcl.iter()
+                .position(|t| t.contains(what))
+                .unwrap_or_else(|| panic!("no {what} in {tcl:#?}"))
+        };
+        // No checkpoint is handed to link_design: each is read into its
+        // black box afterwards.
+        assert!(!tcl.iter().any(|t| t.contains("add_files")), "{tcl:#?}");
+        let link = at("link_design -top top -part p");
+        let fill = at("read_checkpoint -cell $cell");
+        assert!(tcl[fill].contains("cips {/o/cips.dcp}"), "{}", tcl[fill]);
+        assert!(tcl[fill].contains("clk {/o/clk.dcp}"), "{}", tcl[fill]);
+        let check = at("black boxes no IP checkpoint filled");
+        let xdc = at("read_xdc [list {/w/constraints/synth/t.xdc}]");
+        let noc = at("report_drc -name vw_modnoc");
+        let xpm = at("xpm_cdc_gray {/x/xpm_cdc/tcl/xpm_cdc_gray.tcl}");
+        assert!(at("Project 1-486} -new_severity INFO") < link);
+        assert!(link < fill && fill < at("reset_msg_config"));
+        assert!(at("reset_msg_config") < check);
+        assert!(check < xdc && xdc < noc && noc < xpm, "{tcl:#?}");
         assert!(tcl
             .last()
             .unwrap()
