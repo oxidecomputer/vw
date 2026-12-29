@@ -26,9 +26,12 @@ namespace eval ::vw {
     # The pid of the Vivado process that owns the protocol socket.
     # `fork_vivado` children (Vivado 2026.x synth_design forks one per
     # partition during technology mapping) inherit this interpreter,
-    # our `puts` / send_msg_id overrides and `capturing`, but close
-    # their inherited fds first, the socket among them. See
-    # `stream_stdout`.
+    # our `puts` / send_msg_id overrides, the context and proc-body
+    # wrappers and `capturing`, but close their inherited fds first,
+    # the socket among them. Every shim hook checks `::vw::forked`
+    # and becomes a pass-through in a child: the child's stdout is a
+    # Vivado-owned log or message file, not vw's PTY, and nothing on
+    # the vw side reads it.
     variable shim_pid [pid]
     # The eval id currently being processed. `puts` writes that would
     # go to stdout while `capturing` is set are forwarded immediately
@@ -76,7 +79,18 @@ namespace eval ::vw {
 
 rename puts ::vw::real_puts
 
+# True in a process forked from the shim's Vivado (e.g. a
+# `fork_vivado` child). Such a process inherits every hook below but
+# not vw's PTY or protocol socket, so each hook passes straight
+# through to Vivado's own behavior there.
+proc ::vw::forked {} {
+    expr {[pid] != $::vw::shim_pid}
+}
+
 proc puts {args} {
+    if {[::vw::forked]} {
+        return [::vw::real_puts {*}$args]
+    }
     set len [llength $args]
     set start 0
     set nonewline 0
@@ -172,8 +186,10 @@ proc ::vw::stream_stdout {id data} {
     # anyway). Writing to it raises a Tcl error that ends the child
     # with status 1 at its first `puts`; synth_design's parent then
     # waits forever for the child's result. The child's stdout is the
-    # log file fork_vivado gave it, so write there.
-    if {[pid] != $::vw::shim_pid} {
+    # log file fork_vivado gave it, so write there. (The callers
+    # already pass through in a child; this is a second line of
+    # defense for any future caller.)
+    if {[::vw::forked]} {
         ::vw::real_puts -nonewline stdout $data
         return
     }
@@ -257,6 +273,9 @@ variable ::vw::rpc_next_id 1
 
 proc ::vw::rpc_call {method {args_json "null"}} {
     variable protocol_sock
+    if {[::vw::forked]} {
+        error "vw::rpc_call is not available in a forked Vivado process"
+    }
     if {!$::vw::capturing} {
         error "vw::rpc_call must be invoked from inside an eval"
     }
@@ -1079,8 +1098,10 @@ proc ::vw::install_send_msg_override {} {
     # [optional args]`. We accept the same.
     proc ::common::send_msg_id {id severity msg args} {
         # Reentrancy guard — if our stack walk somehow triggers
-        # another send_msg_id, fall back to the original.
-        if {$::vw::in_send_msg_id} {
+        # another send_msg_id, fall back to the original. In a
+        # forked child, always use the original so the message lands
+        # in the child's own Vivado log / message file.
+        if {$::vw::in_send_msg_id || [::vw::forked]} {
             return [uplevel 1 [list ::vw::orig_send_msg_id \
                 $id $severity $msg {*}$args]]
         }
@@ -1168,6 +1189,14 @@ proc ::vw::install_command_context {name} {
     # forwarded so the wrapped command's return value, error code,
     # and -errorinfo all flow back unchanged to the caller.
     proc ::$name {args} [string map [list @ORIG@ $orig] {
+        # Pass straight through in a forked child: no stack walk, no
+        # markers on a stdout vw doesn't read.
+        if {[::vw::forked]} {
+            set rc [catch {
+                uplevel 1 [list @ORIG@ {*}$args]
+            } result options]
+            return -options $options $result
+        }
         # Skip 1 = this wrapper's own frame, so the deepest reported
         # frame is the user proc that called the wrapped command.
         set frames [::vw::capture_stack 1]
@@ -1197,6 +1226,7 @@ proc ::vw::install_all_context_wrappers {} {
 # line per frame plus begin/end bookends, so the Rust PTY filter
 # can match line-by-line without needing a base64 decoder.
 proc ::vw::emit_pty_ctx_begin {frames} {
+    if {[::vw::forked]} { return }
     ::vw::real_puts stdout "__VW_CTX_BEGIN__"
     foreach f $frames {
         ::vw::real_puts stdout "__VW_CTX_FRAME__:$f"
@@ -1206,6 +1236,7 @@ proc ::vw::emit_pty_ctx_begin {frames} {
 }
 
 proc ::vw::emit_pty_ctx_end {} {
+    if {[::vw::forked]} { return }
     ::vw::real_puts stdout "__VW_CTX_END__"
     flush stdout
 }
@@ -1290,16 +1321,24 @@ proc ::vw::install_proc_body_wrap {} {
     # interpolation risks. `catch` preserves rc/result/errorcode/
     # errorinfo across the wrap so the wrapped proc behaves
     # identically to the unwrapped original.
+    # In a forked child the markers are skipped, and so is the stack
+    # walk that feeds them (the costly part).
     variable proc_body_template {
-        ::vw::emit_pty_ctx_begin [::vw::capture_stack 0]
+        set _vw_ctx_on [expr {![::vw::forked]}]
+        if {$_vw_ctx_on} {
+            ::vw::emit_pty_ctx_begin [::vw::capture_stack 0]
+        }
         set _vw_ctx_rc [catch {@BODY@} _vw_ctx_result _vw_ctx_opts]
-        ::vw::emit_pty_ctx_end
+        if {$_vw_ctx_on} {
+            ::vw::emit_pty_ctx_end
+        }
         return -options $_vw_ctx_opts $_vw_ctx_result
     }
     ::vw::orig_proc_for_body_wrap ::proc {name spec body} {
         # Delegate straight through when we're not inside a user
-        # eval — Vivado's own lib procs go untouched.
-        if {!$::vw::capturing} {
+        # eval — Vivado's own lib procs go untouched — or when this
+        # is a forked child.
+        if {!$::vw::capturing || [::vw::forked]} {
             return [uplevel 1 [list ::vw::orig_proc_for_body_wrap \
                 $name $spec $body]]
         }
