@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use vw_api_types_versions::latest::{
-    Environment, EnvironmentImages, SshKeyPair, Toolchain, UserEnvironment,
-    UserEnvironmentPathParam,
+    Environment, EnvironmentImages, OxideInstance, SshKeyPair, Toolchain,
+    UserEnvironment, UserEnvironmentPathParam,
 };
 use vw_api_types_versions::v1;
 
@@ -119,8 +119,10 @@ pub(crate) enum GetError {
 pub(crate) enum UpdateError {
     #[error("environment does not exist")]
     NoSuchEnvironment,
-    #[error("encoding environment: {0}")]
-    Encode(#[from] serde_json::Error),
+    #[error("environment has been deleted and recreated")]
+    Replaced,
+    #[error("encoding or decoding environment: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("beginning write transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
     #[error("opening environments table: {0}")]
@@ -378,26 +380,134 @@ pub(crate) fn get_environment_status(
     Ok(decode_environment(value.value())?)
 }
 
-pub(crate) fn update_environment_status(
-    key: UserEnvironmentPathParam,
-    env: Environment,
+/// Record what the rack says about one of an environment's instances.
+///
+/// `public_key` is the environment's key as the caller last read it, and is
+/// what says the record is still the one the caller was looking at. A name is
+/// not enough: an environment can be deleted and recreated while a reconciler
+/// pass is waiting on the rack, and recording the old environment's instance
+/// against the new one is what would make the new one adopt it. Every
+/// environment gets a keypair of its own, so the key tells them apart.
+///
+/// One transaction, so that nothing can be replaced between the check and the
+/// write.
+pub(crate) fn update_instance_status(
+    env: UserEnvironmentPathParam,
+    public_key: Option<&str>,
+    kind: InstanceKind,
+    instance: Option<OxideInstance>,
 ) -> Result<(), UpdateError> {
-    let db_key = self::key(&key.user, &key.name);
-    let value = serde_json::to_string(&env)?;
+    update_instance_status_in(db(), env, public_key, kind, instance)
+}
 
-    let tx = db().begin_write()?;
+fn update_instance_status_in(
+    db: &Database,
+    env: UserEnvironmentPathParam,
+    public_key: Option<&str>,
+    kind: InstanceKind,
+    instance: Option<OxideInstance>,
+) -> Result<(), UpdateError> {
+    let key = key(&env.user, &env.name);
+
+    let tx = db.begin_write()?;
     {
-        let mut table = tx.open_table(ENVIRONMENTS)?;
-        // Only an update: creating an environment goes through
-        // `create_environment` so that its images get resolved.
-        if table.get(db_key.as_str())?.is_none() {
-            return Err(UpdateError::NoSuchEnvironment);
+        let mut environments = tx.open_table(ENVIRONMENTS)?;
+        let mut environment = match environments.get(key.as_str())? {
+            Some(value) => decode_environment(value.value())?,
+            None => return Err(UpdateError::NoSuchEnvironment),
+        };
+
+        let recorded_key = match tx.open_table(SSH_KEYS)?.get(key.as_str())? {
+            Some(value) => Some(
+                serde_json::from_str::<SshKeyPair>(value.value())?.public_key,
+            ),
+            None => None,
+        };
+        if recorded_key.as_deref() != public_key {
+            return Err(UpdateError::Replaced);
         }
-        table.insert(db_key.as_str(), value.as_str())?;
+
+        let slot = match kind {
+            InstanceKind::Vivado => &mut environment.vivado_instance,
+            InstanceKind::Helios => &mut environment.helios_instance,
+            InstanceKind::Artifact => &mut environment.artifact_instance,
+        };
+        *slot = instance;
+
+        let value = serde_json::to_string(&environment)?;
+        environments.insert(key.as_str(), value.as_str())?;
     }
     tx.commit()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod update_test {
+    use super::*;
+
+    #[test]
+    fn a_status_for_a_replaced_environment_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("vw.redb")).unwrap();
+        let env = UserEnvironmentPathParam {
+            user: "ferris".into(),
+            name: "alpha".into(),
+        };
+        let record = serde_json::to_string(&Environment {
+            name: "alpha".into(),
+            toolchain: Toolchain::default(),
+            images: None,
+            vivado_instance: None,
+            helios_instance: None,
+            artifact_instance: None,
+        })
+        .unwrap();
+        let keys = serde_json::to_string(&SshKeyPair {
+            public_key: "new".into(),
+            private_key: "private".into(),
+        })
+        .unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(ENVIRONMENTS)
+            .unwrap()
+            .insert("ferris/alpha", record.as_str())
+            .unwrap();
+        tx.open_table(SSH_KEYS)
+            .unwrap()
+            .insert("ferris/alpha", keys.as_str())
+            .unwrap();
+        tx.commit().unwrap();
+
+        let seen = OxideInstance {
+            id: Some(uuid::Uuid::new_v4()),
+            state: oxide::types::InstanceState::Stopping,
+            external_ip: None,
+            internal_ip: None,
+        };
+        let update = |key| {
+            update_instance_status_in(
+                &db,
+                env.clone(),
+                Some(key),
+                InstanceKind::Vivado,
+                Some(seen.clone()),
+            )
+        };
+        let recorded = || {
+            let tx = db.begin_read().unwrap();
+            let table = tx.open_table(ENVIRONMENTS).unwrap();
+            let value = table.get("ferris/alpha").unwrap().unwrap();
+            decode_environment(value.value()).unwrap().vivado_instance
+        };
+
+        // From a pass that read the environment this one replaced.
+        assert!(matches!(update("old"), Err(UpdateError::Replaced)));
+        assert!(recorded().is_none());
+
+        update("new").unwrap();
+        assert_eq!(recorded().unwrap().id, seen.id);
+    }
 }
 
 #[cfg(test)]

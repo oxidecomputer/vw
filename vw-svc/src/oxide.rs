@@ -502,11 +502,24 @@ impl Session {
             return Ok(());
         }
 
-        let existing = self.ssh_key_names().await?;
+        let existing = self.ssh_keys().await?;
 
         for (name, (user, environment, public_key)) in wanted {
-            if existing.contains(&name) {
-                continue;
+            if let Some(registered) = existing.get(&name) {
+                if same_public_key(registered, &public_key) {
+                    continue;
+                }
+                // Left by an environment of the same name that was deleted and
+                // recreated before its key was reaped. An instance built with
+                // it would open to a key nobody has any more.
+                info!(log, "replacing a previous environment's ssh key";
+                    "key" => &name,
+                );
+                self.client
+                    .current_user_ssh_key_delete()
+                    .ssh_key(name.as_str())
+                    .send()
+                    .await?;
             }
 
             info!(log, "registering environment ssh key"; "key" => &name);
@@ -538,20 +551,21 @@ impl Session {
         Ok(())
     }
 
-    /// The names of every ssh key on the silo user this service acts as.
-    async fn ssh_key_names(
+    /// Every ssh key on the silo user this service acts as, by name.
+    async fn ssh_keys(
         &self,
-    ) -> Result<std::collections::BTreeSet<String>, OxideError> {
-        let mut names = std::collections::BTreeSet::new();
+    ) -> Result<std::collections::BTreeMap<String, String>, OxideError> {
+        let mut found = std::collections::BTreeMap::new();
         let mut keys = self
             .client
             .current_user_ssh_key_list()
             .limit(PAGE_SIZE)
             .stream();
         while let Some(key) = keys.next().await {
-            names.insert(key?.name.to_string());
+            let key = key?;
+            found.insert(key.name.to_string(), key.public_key);
         }
-        Ok(names)
+        Ok(found)
     }
 
     /// Delete silo ssh keys belonging to environments that are gone.
@@ -664,6 +678,74 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    /// Clear the way for instances that are about to be created for the first
+    /// time, and report the ones that still have a disk in the way.
+    ///
+    /// A disk already carrying the name of an instance that has never been
+    /// asked for belongs to an earlier environment of the same name, deleted
+    /// and recreated before [`Self::reap_disks`] got to it. That pass will not
+    /// touch it now, because the name is wanted again, and the create cannot
+    /// succeed while it is there.
+    ///
+    /// `names` must hold only instances with nothing recorded against them.
+    /// Once a create has been asked for, a disk by that name may be the one
+    /// it is laying down.
+    pub(crate) async fn clear_stale_disks(
+        &self,
+        names: &std::collections::BTreeSet<String>,
+        log: &Logger,
+    ) -> Result<std::collections::BTreeSet<String>, OxideError> {
+        let mut blocked = std::collections::BTreeSet::new();
+        if names.is_empty() {
+            return Ok(blocked);
+        }
+
+        let mut disks = self
+            .client
+            .disk_list()
+            .project(self.project.as_str())
+            .limit(PAGE_SIZE)
+            .stream();
+        while let Some(disk) = disks.next().await {
+            let disk = disk?;
+            let name = disk.name.to_string();
+            if !names.contains(&name) {
+                continue;
+            }
+
+            if !matches!(disk.state, types::DiskState::Detached) {
+                info!(log, "waiting on a previous environment's boot disk";
+                    "disk" => &name,
+                    "state" => ?disk.state,
+                );
+                blocked.insert(name);
+                continue;
+            }
+
+            info!(log, "deleting a previous environment's boot disk";
+                "disk" => &name,
+            );
+            if let Err(e) = self
+                .client
+                .disk_delete()
+                .disk(name.as_str())
+                .project(self.project.as_str())
+                .send()
+                .await
+            {
+                // Whether it was refused or merely not heard back from, the
+                // next pass looks again. Only this instance has to wait.
+                warn!(log, "cannot delete a previous environment's boot disk";
+                    "disk" => &name,
+                    slog_error_chain::InlineErrorChain::new(&e),
+                );
+                blocked.insert(name);
+            }
+        }
+
+        Ok(blocked)
     }
 
     /// Resolve the images an environment's instances should boot from.
@@ -1031,6 +1113,16 @@ fn already_exists(error: &OxideError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether two OpenSSH public keys are the same key.
+///
+/// The type and the key itself, leaving out the trailing comment and any
+/// surrounding whitespace: neither changes what the key opens.
+fn same_public_key(a: &str, b: &str) -> bool {
+    a.split_whitespace()
+        .take(2)
+        .eq(b.split_whitespace().take(2))
 }
 
 /// Whether an error leaves the outcome of a request genuinely unknown.
@@ -1472,6 +1564,15 @@ mod test {
                 "'{ours}' is ours, unwanted and detached, so it should go",
             );
         }
+    }
+
+    #[test]
+    fn a_public_key_is_compared_without_its_comment() {
+        assert!(same_public_key("ssh-ed25519 AAAA vw", "ssh-ed25519 AAAA\n"));
+        assert!(!same_public_key(
+            "ssh-ed25519 AAAA vw",
+            "ssh-ed25519 BBBB vw"
+        ));
     }
 
     #[test]
