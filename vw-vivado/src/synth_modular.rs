@@ -201,8 +201,10 @@ fn user_tcl(
         ),
         // The black boxes are the point, and link — which fails on any it
         // can't fill — is where they're resolved. Not a critical warning
-        // here.
+        // here. Project 1-560 is the same message for a module with more
+        // than one instance.
         "set_msg_config -id {Project 1-486} -new_severity INFO".to_string(),
+        "set_msg_config -id {Project 1-560} -new_severity INFO".to_string(),
         // 2026.2's synth_design validates the NoC at design entry, and
         // fails to on every black box it finds there. Link validates the
         // whole design's NoC instead, where nothing is missing.
@@ -282,9 +284,13 @@ fn link_tcl(
         tcl_word(edif)
     )];
     // Until they're filled the black boxes are expected; the check after
-    // the fill fails on any left.
+    // the fill fails on any left. Project 1-560 is the same message for a
+    // module with more than one instance.
     tcl.push(
         "set_msg_config -id {Project 1-486} -new_severity INFO".to_string(),
+    );
+    tcl.push(
+        "set_msg_config -id {Project 1-560} -new_severity INFO".to_string(),
     );
     tcl.push(format!("link_design -top {top} -part {part}"));
     let dcps = ip
@@ -307,6 +313,9 @@ fn link_tcl(
     ));
     tcl.push(
         "reset_msg_config -id {Project 1-486} -default_severity".to_string(),
+    );
+    tcl.push(
+        "reset_msg_config -id {Project 1-560} -default_severity".to_string(),
     );
     tcl.push(
         "set bbs [get_cells -quiet -hierarchical -filter {IS_BLACKBOX == TRUE}]\n\
@@ -568,6 +577,8 @@ mod test {
         let noc = at("report_drc -name vw_modnoc");
         let xpm = at("xpm_cdc_gray {/x/xpm_cdc/tcl/xpm_cdc_gray.tcl}");
         assert!(at("Project 1-486} -new_severity INFO") < link);
+        assert!(at("Project 1-560} -new_severity INFO") < link);
+        assert!(fill < at("reset_msg_config -id {Project 1-560}"));
         assert!(link < fill && fill < at("reset_msg_config"));
         assert!(at("reset_msg_config") < check);
         assert!(check < xdc && xdc < noc && noc < xpm, "{tcl:#?}");
